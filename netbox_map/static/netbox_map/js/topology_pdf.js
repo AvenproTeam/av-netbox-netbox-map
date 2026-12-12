@@ -149,7 +149,7 @@
     };
 
     TopologyPDF.prototype.exportPDF = function() {
-        if (this.state.topologyMode === 'apps') {
+        if (this.state.topologyMode === 'apps' || this.state.topologyMode === 'hosting') {  // [fork: hosting]
             return this.exportAppPDF();
         }
         return this._exportNetworkPDF();
@@ -531,6 +531,10 @@
             return e.edge_type === 'dependency' &&
                 nodeIds.has(edgeSourceId(e)) && nodeIds.has(edgeTargetId(e));
         });
+        // [fork: hosting] hosting mode: also VM / cluster / host cards and hosting edges
+        var hostingPdf = window.TopologyApp && window.TopologyApp.Hosting
+            ? window.TopologyApp.Hosting.pdfScope(state, nodeData) : null;
+        if (hostingPdf) { nodes = hostingPdf.nodes; nodeIds = hostingPdf.nodeIds; edges = hostingPdf.edges; }
 
         // Warn the user before kicking off a very large render (#43)
         if (nodes.length + edges.length > 600) {
@@ -604,6 +608,9 @@
             doc.setLineWidth(Math.max(ts(e.dependency_type === 'soft' ? 0.8 : 1.2), 0.15));
             if (e.dependency_type === 'soft') doc.setLineDashPattern([1.5, 1]);
             else doc.setLineDashPattern([]);
+            var dashedHosting = e.edge_type === 'failover_to' || e.edge_type === 'deployed_on'
+                || e.edge_type === 'cluster_member';  // [fork: hosting]
+            if (dashedHosting) doc.setLineDashPattern([1.2, 1]);
 
             // Bezier curves — each edge gets a unique path
             var sx, stx, sDir, tDir;
@@ -635,7 +642,7 @@
             // Arrow at target
             var arrSize = Math.max(ts(4), 0.6);
             doc.setFillColor(rgb.r, rgb.g, rgb.b);
-            if (e.dependency_type !== 'soft') {
+            if (e.dependency_type !== 'soft' && e.edge_type === 'dependency') {  // [fork: hosting] no arrows on hosting edges
                 doc.triangle(
                     tx(stx), ty(sty),
                     tx(stx) + arrSize * tDir, ty(sty) - arrSize * 0.5,
@@ -697,6 +704,7 @@
 
             // Subtitle (group · env)
             var sub = [n.group, n.environment].filter(Boolean).join(' \u00B7 ');
+            if (hostingPdf && n.node_type !== 'application') sub = window.TopologyApp.Hosting.subtitle(n);  // [fork: hosting]
             doc.setFontSize(Math.max(fs(8), 2));
             doc.setFont('helvetica', 'normal');
             doc.setTextColor(130, 130, 145);

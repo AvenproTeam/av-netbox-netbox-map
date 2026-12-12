@@ -160,6 +160,11 @@ urlpatterns = (
         views.AppTopologyDetailView.as_view(),
         name='topology_app_detail',
     ),
+    path(
+        'topology/impact/',
+        views.TopologyImpactView.as_view(),
+        name='topology_impact',
+    ),
 
     # AJAX marker detail
     path(

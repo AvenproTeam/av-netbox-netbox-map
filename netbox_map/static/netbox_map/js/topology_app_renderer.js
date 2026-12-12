@@ -55,6 +55,8 @@
                 edges.push(copy);
             }
         });
+        // [fork: hosting] VM / cluster / host nodes and hosting edges in hosting mode
+        if (App.Hosting) App.Hosting.extendRender(this.state, rawNodes, rawEdges, nodes, edges);
 
         // ── Build lookups + port structures ──
         this._byId = {};
@@ -135,6 +137,8 @@
 
         // Layout app nodes using dagre (device positions are already set by network renderer)
         this._layoutOverlay(nodes, edges, deviceNodes);
+        // [fork: hosting] VM / cluster columns between host devices and apps
+        if (App.Hosting) App.Hosting.layoutOverlay(this, nodes, edges, deviceNodes);
         this._assignPortSides(edges);
 
         // Draw edges in edge-layer (behind ALL cards), app cards in overlay-node-layer
@@ -150,6 +154,7 @@
         this._ensureMarkers();
         this._paintEdges(edges, edgeLayer);
         this._paintCards(nodes, overlayNodeLayer);
+        if (App.Hosting) App.Hosting.paintCards(this, nodes, overlayNodeLayer);  // [fork: hosting]
         this._bind(edges);
 
         this.base._stencilNodeData = (this.base._stencilNodeData || []).concat(nodes);
@@ -556,6 +561,7 @@
             // Merge all cards into one selection for interactions
             this._cards = nodeLayer.selectAll('.acard, .dcard');
         }
+        if (App.Hosting) App.Hosting.paintCards(this, nodes, nodeLayer);  // [fork: hosting]
         this._bind(edges);
     };
 
@@ -856,6 +862,7 @@
 
     AppRenderer.prototype._paintCards = function(nodes, layer) {
         var self = this;
+        if (App.Hosting) nodes = nodes.filter(function(n) { return !App.Hosting.isHostingNode(n); });  // [fork: hosting]
 
         var cards = layer.selectAll('.acard')
             .data(nodes).enter().append('g')
@@ -1214,7 +1221,7 @@
 
                 // Redraw app edges only (don't touch network cables)
                 self._lines.filter(function(e) {
-                    return e.edge_type === 'dependency' || e.edge_type === 'deployed_on';
+                    return e.edge_type !== 'cable';  // [fork: hosting] also hosting edges
                 }).attr('d', function(e) { return self._edgePath(e); });
                 self._updateDots();
             })
@@ -1224,7 +1231,7 @@
                     // Reassign port sides after drag — only update app edges, not network cables
                     self._assignPortSides(edges);
                     self._lines.filter(function(e) {
-                        return e.edge_type === 'dependency' || e.edge_type === 'deployed_on';
+                        return e.edge_type !== 'cable';  // [fork: hosting] also hosting edges
                     }).attr('d', function(e) { return self._edgePath(e); });
                 }
             })
@@ -1372,6 +1379,7 @@
 
     AppRenderer.prototype.simulateFailure = function(nodeId) {
         var self = this;
+        if (App.Hosting) return App.Hosting.simulate(nodeId);  // [fork: hosting] server-side impact
         if (!this._cards || !this._lines) return;
 
         // Build reverse adjacency with dep type
@@ -1456,6 +1464,7 @@
     };
 
     AppRenderer.prototype.clearSimulation = function() {
+        if (App.Hosting) App.Hosting.clearPaint();  // [fork: hosting]
         this._simulationActive = false;
         if (this._cards) {
             this._cards

@@ -15,7 +15,7 @@ from django.views.decorators.csrf import ensure_csrf_cookie
 from netbox.views import generic
 from utilities.views import ViewTab, register_model_view
 
-from . import filtersets, forms, tables
+from . import filtersets, forms, hosting, tables
 from .choices import get_all_type_configs
 from .models import (
     Application,
@@ -97,6 +97,8 @@ class TopologyView(LoginRequiredMixin, View):
             'saved_views': list(saved_views),
             'saved_views_json': json.dumps(list(saved_views)),
             'topology_mode': topology_mode or '',
+            # Hosting chain UI (topology_hosting.js), off unless the plugin setting is on
+            'hosting_view': hosting.hosting_view_enabled(),
         })
 
 
@@ -1976,6 +1978,7 @@ class AppTopologyDataView(LoginRequiredMixin, View):
         device_ids_param = request.GET.get('device_ids')
         highlight_device_param = request.GET.get('highlight_device')
         tags = request.GET.getlist('tag')
+        include_hosting = request.GET.get('include_hosting') in ('1', 'true')
 
         apps = Application.objects.select_related('group', 'tenant', 'site', 'primary_ip').annotate(
             deploy_count=Count('deployments', distinct=True),
@@ -2023,6 +2026,9 @@ class AppTopologyDataView(LoginRequiredMixin, View):
                     host_type=device_ct, host_id__in=dev_ids
                 ).values_list('application_id', flat=True)
             )
+            if include_hosting:
+                # Also apps running in VMs on these devices (or their clusters)
+                deployed_app_ids |= hosting.app_ids_on_devices(dev_ids)
             if deployed_app_ids:
                 # Expand to include dependency partners (1 level)
                 related_ids = set(deployed_app_ids)
@@ -2214,6 +2220,12 @@ class AppTopologyDataView(LoginRequiredMixin, View):
             application_id__in=app_ids,
         ).select_related('host_type')
 
+        if include_hosting:
+            # VM / cluster nodes, hosting edges and host health (hosting.py)
+            return JsonResponse(hosting.apply_hosting_to_app_topology(
+                nodes, edges, deployments.select_related('application'),
+            ))
+
         device_ct = ContentType.objects.get_for_model(Device)
         device_ids = set()
         for dep in deployments:
@@ -2226,30 +2238,12 @@ class AppTopologyDataView(LoginRequiredMixin, View):
                 'device_type__manufacturer', 'role', 'site', 'rack',
             )
             for device in devices:
-                device_node = {
-                    'id': f'device-{device.pk}',
-                    'device_id': device.pk,
-                    'node_type': 'device',
-                    'name': device.name or str(device),
-                    'role': device.role.name if device.role else '',
-                    'role_slug': device.role.slug if device.role else '',
-                    'role_color': f'#{device.role.color}' if device.role and device.role.color else '#6c757d',
-                    'device_type': str(device.device_type) if device.device_type else '',
-                    'status': device.get_status_display(),
-                    'status_value': device.status,
-                    'site': device.site.name if device.site else '',
-                    'rack': device.rack.name if device.rack else '',
-                    'url': device.get_absolute_url(),
-                    'ports': [],
-                    'interface_count': 0,
-                }
-                nodes.append(device_node)
+                nodes.append(hosting.device_node(device))
 
         # ── Role-aware status propagation ──
         # Statuses: 'down' (all hosts dead), 'degraded' (primary down but standby exists),
         #           'healthy' (all hosts up)
-        DOWN_STATUSES = {'offline', 'failed', 'decommissioning'}
-        FAILOVER_ROLES = {'standby', 'replica'}
+        DOWN_STATUSES = hosting.DOWN_STATUSES
 
         if device_ids:
             down_devices = {}  # device_id -> device_name
@@ -2272,96 +2266,18 @@ class AppTopologyDataView(LoginRequiredMixin, View):
                     if not app_node:
                         continue
 
-                    primaries = [(did, r) for did, r in host_list if r not in FAILOVER_ROLES]
-                    failovers = [(did, r) for did, r in host_list if r in FAILOVER_ROLES]
-                    down_primary_names = [down_devices[did] for did, r in primaries if did in down_devices]
-                    down_failover_names = [down_devices[did] for did, r in failovers if did in down_devices]
-
-                    if not down_primary_names and not down_failover_names:
+                    status, reasons = hosting.classify_by_roles(host_list, down_devices)
+                    if status is None:
                         continue  # all hosts up
 
-                    all_primaries_down = len(down_primary_names) == len(primaries) if primaries else True
-                    all_failovers_down = len(down_failover_names) == len(failovers) if failovers else True
-                    has_live_failover = failovers and not all_failovers_down
-
-                    reasons = down_primary_names + down_failover_names
-
-                    if all_primaries_down and all_failovers_down:
-                        app_node['host_status'] = 'down'
-                        app_node['host_down'] = True
-                    elif all_primaries_down and has_live_failover:
-                        app_node['host_status'] = 'degraded'
-                        app_node['host_down'] = False
-                    elif down_primary_names:
-                        app_node['host_status'] = 'degraded'
-                        app_node['host_down'] = False
-                    else:
-                        app_node['host_status'] = 'degraded'
-                        app_node['host_down'] = False
-
+                    app_node['host_status'] = status
+                    app_node['host_down'] = status == 'down'
                     app_node['host_down_reasons'] = reasons
 
-                # Step 2: Cascade through dependency chain (BFS)
-                # Edge convention: source DEPENDS ON target
-                # Build reverse adjacency with dep type: target_pk -> [(source_pk, dep_type)]
-                reverse_deps = {}
-                for d in deps:
-                    reverse_deps.setdefault(d.target_application_id, []).append(
-                        (d.source_application_id, d.dependency_type)
-                    )
-
-                # BFS cascade with cycle safety and status escalation
-                from collections import deque
-                queue = deque()
-                for pk_seed, node_seed in app_map.items():
-                    if node_seed.get('host_status') in ('down', 'degraded'):
-                        queue.append(pk_seed)
-
-                max_iterations = len(app_map) * 3  # cycle safety
-                iterations = 0
-                while queue and iterations < max_iterations:
-                    iterations += 1
-                    current_pk = queue.popleft()
-                    current_node = app_map.get(current_pk)
-                    if not current_node:
-                        continue
-                    current_status = current_node.get('host_status', 'healthy')
-                    if current_status == 'healthy':
-                        continue
-                    reason = current_node['name']
-
-                    for dependent_pk, dep_type in reverse_deps.get(current_pk, []):
-                        dep_node = app_map.get(dependent_pk)
-                        if not dep_node:
-                            continue
-
-                        # Determine propagated status
-                        new_status = 'down' if (current_status == 'down' and dep_type == 'hard') else 'degraded'
-
-                        existing = dep_node.get('host_status', 'healthy')
-                        escalated = False
-
-                        # Only escalate, never downgrade
-                        # IMPORTANT: host_down stays unchanged — it tracks OWN host state only
-                        # dep_down_reasons tracks cascaded dependency failures separately
-                        if existing == 'down':
-                            pass  # already worst
-                        elif new_status == 'down':
-                            dep_node['host_status'] = 'down'
-                            escalated = True
-                        elif existing == 'healthy':
-                            dep_node['host_status'] = 'degraded'
-                            escalated = True
-
-                        # Track dependency reasons separately from host reasons
-                        if 'dep_down_reasons' not in dep_node:
-                            dep_node['dep_down_reasons'] = []
-                        if reason not in dep_node['dep_down_reasons']:
-                            dep_node['dep_down_reasons'].append(reason)
-
-                        # Re-enqueue if status was escalated (handles cycles correctly)
-                        if escalated:
-                            queue.append(dependent_pk)
+                # Step 2: Cascade through dependency chain (BFS, hard = down, soft = degraded)
+                hosting.cascade_dependencies(app_map, [
+                    (d.source_application_id, d.target_application_id, d.dependency_type) for d in deps
+                ])
 
         # Add deployed-on edges (with port references for mixed mode routing)
         for dep in deployments:
@@ -2490,6 +2406,23 @@ class AppTopologyDetailView(LoginRequiredMixin, View):
             'downstream': downstream,
             'deployments': deployments,
         })
+
+
+class TopologyImpactView(LoginRequiredMixin, View):
+    """AJAX endpoint: what goes down / degraded when the given nodes fail.
+
+    ``?node=device-4`` (repeatable; also ``vm-``, ``cluster-``, ``app-``).
+    """
+
+    def get(self, request):
+        node_ids = request.GET.getlist('node')
+        invalid = [n for n in node_ids if hosting.parse_node_id(n) is None]
+        if not node_ids or invalid:
+            return JsonResponse(
+                {'error': 'Pass one or more node=<app|vm|device|cluster>-<id> parameters', 'invalid': invalid},
+                status=400,
+            )
+        return JsonResponse(hosting.impact_for_nodes(node_ids))
 
 
 #

@@ -16,6 +16,7 @@
     renderer.init();
 
     var appRenderer = App.AppRenderer ? new App.AppRenderer(state, events, renderer) : null;
+    if (App.Hosting) App.Hosting.attach(state, events, renderer, appRenderer);  // [fork: hosting]
 
     // Expose events for inline handlers
     App._events = events;
@@ -402,6 +403,7 @@
                 }
             }
         }
+        if (App.Hosting) App.Hosting.applyModeUI(mode);  // [fork: hosting]
     }
 
     function switchToMode(mode) {
@@ -418,7 +420,7 @@
 
         if (mode === 'mixed') {
             loadMixedTopology();
-        } else if (mode === 'apps') {
+        } else if (mode === 'apps' || mode === 'hosting') {  // [fork: hosting]
             loadAppTopology();
         } else {
             loadTopology();
@@ -429,6 +431,8 @@
     if (modeNetwork) modeNetwork.addEventListener('click', function() { switchToMode('network'); });
     if (modeApps) modeApps.addEventListener('click', function() { switchToMode('apps'); });
     if (modeMixed) modeMixed.addEventListener('click', function() { switchToMode('mixed'); });
+    var modeHosting = document.getElementById('mode-hosting');  // [fork: hosting]
+    if (modeHosting) modeHosting.addEventListener('click', function() { switchToMode('hosting'); });
 
     // ── URL param reading — takes priority over saved layout ──
     var urlMode = container.getAttribute('data-topology-mode');
@@ -438,13 +442,14 @@
     }
 
     // Initial load — URL mode > saved layout mode > default
-    if (urlMode === 'apps' || urlMode === 'mixed') {
+    if (urlMode === 'apps' || urlMode === 'mixed' || (urlMode === 'hosting' && App.Hosting)) {  // [fork: hosting]
         state.topologyMode = urlMode;
     } else if (state.savedLayout && state.savedLayout._topology_mode) {
         state.topologyMode = state.savedLayout._topology_mode;
     }
+    if (state.topologyMode === 'hosting' && !App.Hosting) state.topologyMode = 'network';  // [fork: hosting]
 
-    if (state.topologyMode === 'apps' || state.topologyMode === 'mixed') {
+    if (state.topologyMode === 'apps' || state.topologyMode === 'mixed' || state.topologyMode === 'hosting') {
         // Initial load — set up UI but DON'T clear savedLayout (switchToMode wipes it)
         applyModeUI(state.topologyMode);
         if (state.topologyMode === 'mixed') {
@@ -506,6 +511,7 @@
             }
         }
 
+        if (App.Hosting) App.Hosting.appDataParams(state, params);  // [fork: hosting] include_hosting=1
         var url = state.appDataUrl + (params.toString() ? '?' + params.toString() : '');
 
         api.get(url).then(function(data) {
@@ -590,6 +596,7 @@
             if (devIdsVal) appParams.set('device_ids', devIdsVal);
         }
 
+        if (App.Hosting) App.Hosting.appDataParams(state, appParams);  // [fork: hosting] include_hosting=1
         var netUrl = state.topologyUrl + (netParams.toString() ? '?' + netParams.toString() : '');
         var appUrl = state.appDataUrl + (appParams.toString() ? '?' + appParams.toString() : '');
 
@@ -649,6 +656,9 @@
             state.viewMode = 'stencil';
             var netNodes = mergedNodes.filter(function(n) { return n.node_type !== 'application'; });
             var netEdges = mergedEdges.filter(function(e) { return e.edge_type !== 'dependency' && e.edge_type !== 'deployed_on'; });
+            // [fork: hosting] VM / cluster nodes and hosting edges belong to the overlay
+            var hostingSplit = App.Hosting ? App.Hosting.splitMixed(mergedNodes, mergedEdges) : null;
+            if (hostingSplit) { netNodes = hostingSplit.netNodes; netEdges = hostingSplit.netEdges; }
             renderer.render(netNodes, netEdges);
 
             // Step 2: Overlay app cards + dependency/deployed-on edges
@@ -656,6 +666,7 @@
             var positionedDevices = renderer._stencilNodeData || netNodes;
             var appNodes = mergedNodes.filter(function(n) { return n.node_type === 'application'; });
             var appEdges = mergedEdges.filter(function(e) { return e.edge_type === 'dependency' || e.edge_type === 'deployed_on'; });
+            if (hostingSplit) { appNodes = hostingSplit.overlayNodes; appEdges = hostingSplit.overlayEdges; }  // [fork: hosting]
 
             if (appRenderer && appNodes.length > 0) {
                 appRenderer.renderOverlay(appNodes, appEdges, positionedDevices);
@@ -663,7 +674,7 @@
 
             // Merge element selections for shared features
             if (appRenderer && appRenderer._cards && renderer.nodeElements) {
-                var allCards = d3.selectAll('.topo-stencil-node, .acard, .dcard');
+                var allCards = d3.selectAll('.topo-stencil-node, .acard, .dcard, .hcard');  // [fork: hosting] .hcard
                 renderer.nodeElements = allCards;
             }
 
@@ -1207,7 +1218,7 @@
             delete state._allPositionsBeforePP;
             if (state.topologyMode === 'mixed') {
                 loadMixedTopology();
-            } else if (state.topologyMode === 'apps' && appRenderer) {
+            } else if ((state.topologyMode === 'apps' || state.topologyMode === 'hosting') && appRenderer) {  // [fork: hosting]
                 appRenderer.render(state.nodes, state.edges);
             } else {
                 renderer.render(state.nodes, state.edges);
@@ -1446,7 +1457,7 @@
     if (cableCurve) cableCurve.addEventListener('click', function() {
         cableCurve.classList.add('active'); if (cableOrtho) cableOrtho.classList.remove('active');
         state.cableStyle = 'curve';
-        if (state.topologyMode === 'apps' && appRenderer) {
+        if ((state.topologyMode === 'apps' || state.topologyMode === 'hosting') && appRenderer) {  // [fork: hosting]
             appRenderer.switchEdgeStyle('curve');
         } else {
             renderer.switchCableStyle('curve');
@@ -1455,7 +1466,7 @@
     if (cableOrtho) cableOrtho.addEventListener('click', function() {
         if (cableCurve) cableCurve.classList.remove('active'); cableOrtho.classList.add('active');
         state.cableStyle = 'ortho';
-        if (state.topologyMode === 'apps' && appRenderer) {
+        if ((state.topologyMode === 'apps' || state.topologyMode === 'hosting') && appRenderer) {  // [fork: hosting]
             appRenderer.switchEdgeStyle('ortho');
         } else {
             renderer.switchCableStyle('ortho');
