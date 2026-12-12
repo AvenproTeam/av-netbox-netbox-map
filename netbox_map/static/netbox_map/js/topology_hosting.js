@@ -73,6 +73,7 @@
         H.showGuests = !(state.savedLayout && state.savedLayout[HIDE_GUESTS_KEY]);
         syncGuestsButton();
         events.on('data:loaded', updateStats);
+        events.on('device:drag', refitFrames);
     };
 
     /* ── "Guests without apps" toggle ── */
@@ -103,6 +104,13 @@
     H.saveLayout = function(layout) {
         if (H.showGuests) delete layout[HIDE_GUESTS_KEY];
         else layout[HIDE_GUESTS_KEY] = true;
+        // A cluster frame follows its hosts: its saved place is not a user position
+        var L = H.appRenderer && H.appRenderer._hostingLayout;
+        var modePos = H.state && layout['_pos_' + H.state.topologyMode];
+        Object.keys((L && L.frames) || {}).forEach(function(id) {
+            if (layout[id]) layout[id].hosting_frame = true;
+            if (modePos && modePos[id]) modePos[id].hosting_frame = true;
+        });
     };
 
     /* ── Toolbar counter (Hosting mode) ── */
@@ -246,9 +254,10 @@
     H.paintCards = function(ar, nodes, layer) {
         var hostNodes = nodes.filter(H.isHostingNode);
         if (hostNodes.length === 0 && ar.state.topologyMode !== 'hosting') return;
+        var frames = hostNodes.filter(function(n) { return n._frame; });
 
         var cards = layer.selectAll('.hcard')
-            .data(hostNodes, function(d) { return d.id; })
+            .data(hostNodes.filter(function(n) { return !n._frame; }), function(d) { return d.id; })
             .enter().append('g')
             .attr('class', function(d) { return 'hcard hcard-' + d.node_type; })
             .attr('transform', function(d) { return 'translate(' + d.x + ',' + d.y + ')'; });
@@ -318,7 +327,10 @@
         }
 
         H.styleEdges(ar);
-        ar._cards = layer.selectAll('.acard, .dcard, .hcard');
+        if (ar._hostingLayout) relabelGutterPorts(layer);
+        var all = layer.selectAll('.acard, .dcard, .hcard').nodes();
+        if (frames.length) all = paintFrames(ar, frames).nodes().concat(all);
+        ar._cards = d3.selectAll(all);
     };
 
     H.styleEdges = function(ar) {
@@ -330,93 +342,593 @@
             .text(function(d) { return d.label || d.edge_type; });
     };
 
-    /* ── Mixed mode layout: hosts | clusters | VMs | apps ── */
+    /* ── Column layout (Hosting and Mixed modes) ──
+     *
+     * Columns, left to right: [network] cluster | hosts | guests | applications | gutter.
+     * Hosting mode places every column; Mixed mode keeps the network layout and
+     * draws a cluster as a frame around its member hosts instead of a card.
+     *
+     * Each column is an ordered list; vertical positions come from a weighted
+     * isotonic regression (pool adjacent violators): every card gets as close as
+     * possible to the centre it wants (the cards it links to in the next column)
+     * while keeping the column order and a fixed gap between real card heights.
+     * Same data → same positions: no randomness, ties broken by name.
+     */
 
-    H.layoutOverlay = function(ar, nodes, edges, deviceNodes) {
-        var hostNodes = nodes.filter(H.isHostingNode);
-        if (hostNodes.length === 0) return;
-        var saved = ar.state.savedLayout || {};
-        var GAP_X = 90, GAP_Y = 12;
+    var APP_W = 220;           // application card width (topology_app_renderer.js)
+    var NODE_W = 200;          // device / guest / cluster card width
+    var COL_GAP = 100;         // horizontal gap between columns
+    var ROW_GAP = 14;          // vertical gap between cards in a column
+    var FRAME_PAD = 10;        // cluster frame padding around member hosts
+    var FRAME_HEAD = 26;       // cluster frame header (label) height
+    var COMP_GAP = 40;         // vertical gap between unrelated groups
+    var LANE_GAP = 9;          // dependency gutter lane spacing
+    var LANE_START = 16;       // first gutter lane distance from the app column
+    // Port rows (mirror topology_app_renderer.js: HEADER_H + SECTION_HDR_H + PORT_PAD, PORT_H + PORT_GAP)
+    var PORT_TOP = 56, PORT_STEP = 17, PORT_HALF = 8;
 
-        var devById = {};
-        var maxX = -Infinity, maxX220 = -Infinity, minY = Infinity;
-        (deviceNodes || []).forEach(function(n) {
-            if (n.x === undefined || isNaN(n.x)) return;
-            devById[n.id] = n;
-            maxX = Math.max(maxX, n.x + 200);
-            maxX220 = Math.max(maxX220, n.x + 220);
-            minY = Math.min(minY, n.y);
+    function nameCmp(a, b) {
+        return (a.name || '').localeCompare(b.name || '') || String(a.id).localeCompare(String(b.id));
+    }
+    function hOf(n) { return n._cardH || n._h || CARD_H; }
+    function wOf(n) { return n.node_type === 'application' ? APP_W : NODE_W; }
+    function centerOf(n) {
+        if (n._frame) return n._frame.y + n._frame.h / 2;
+        return n.y + hOf(n) / 2;
+    }
+    function mean(list) {
+        return list.length ? list.reduce(function(a, b) { return a + b; }, 0) / list.length : undefined;
+    }
+    function finite(v) { return typeof v === 'number' && isFinite(v); }
+
+    // Saved position of a node, ignoring cluster frames (their place follows the hosts)
+    function savedPos(ar, n) {
+        var s = (ar.state.savedLayout || {})[String(n.id)];
+        if (!s || s.x === undefined || s.hosting_frame) return null;
+        return s;
+    }
+
+    /* Place an ordered column. items: [{n, want (centre y or undefined), w (weight)}].
+     * Minimises sum w * (centre - want)^2 subject to order + gap (weighted PAV). */
+    function placeColumn(items, x, base) {
+        if (!items.length) return;
+        var offsets = [], acc = 0;
+        items.forEach(function(it) { offsets.push(acc); acc += hOf(it.n) + ROW_GAP; });
+        // Desired top relative to the stacked offset; cards with no wish follow their neighbours
+        var z = items.map(function(it, i) {
+            return finite(it.want) ? it.want - hOf(it.n) / 2 - offsets[i] : undefined;
         });
-        if (maxX === -Infinity) { maxX = 0; maxX220 = 0; minY = 0; }
-        var byId = {};
-        nodes.forEach(function(n) { byId[n.id] = n; });
-
-        var members = {}, vmTarget = {}, appVms = {}, appOnDevice = {};
-        edges.forEach(function(e) {
-            var s = idOf(e.source), t = idOf(e.target);
-            if (e.edge_type === 'cluster_member') (members[s] = members[s] || []).push(t);
-            else if (e.edge_type === 'runs_on') vmTarget[s] = t;
-            else if (e.edge_type === 'deployed_on') {
-                if (byId[t] && byId[t].node_type === 'vm') (appVms[s] = appVms[s] || []).push(t);
-                else if (devById[t]) appOnDevice[s] = true;
+        var last;
+        for (var i = 0; i < z.length; i++) { if (z[i] !== undefined) last = z[i]; else if (last !== undefined) z[i] = last; }
+        last = undefined;
+        for (i = z.length - 1; i >= 0; i--) { if (z[i] !== undefined) last = z[i]; else z[i] = last !== undefined ? last : base; }
+        var blocks = [];
+        items.forEach(function(it, i) {
+            var w = finite(it.want) ? (it.w || 1) : 1e-3;
+            blocks.push({ sw: w, swz: w * z[i], n: 1 });
+            while (blocks.length > 1) {
+                var b = blocks[blocks.length - 1], a = blocks[blocks.length - 2];
+                if (a.swz / a.sw <= b.swz / b.sw) break;
+                a.sw += b.sw; a.swz += b.swz; a.n += b.n;
+                blocks.pop();
             }
         });
+        var k = 0;
+        blocks.forEach(function(b) {
+            var zz = b.swz / b.sw;
+            for (var j = 0; j < b.n; j++, k++) {
+                items[k].n.x = x;
+                items[k].n.y = Math.round((zz + offsets[k]) * 10) / 10;
+            }
+        });
+    }
 
-        function h(n) { return n._h || CARD_H; }
-        function center(n) { return n.y + (n._cardH || n._h || CARD_H) / 2; }
-        function mean(list) {
-            return list.length ? list.reduce(function(a, b) { return a + b; }, 0) / list.length : undefined;
+    // Relations between the nodes on the map
+    function relations(nodes, edges, byId) {
+        var r = { members: {}, clusterOf: {}, vmTarget: {}, appAnchors: {}, vmApps: {}, deviceApps: {} };
+        edges.forEach(function(e) {
+            var s = idOf(e.source), t = idOf(e.target);
+            if (!byId[s] || !byId[t]) return;
+            if (e.edge_type === 'cluster_member') {
+                (r.members[s] = r.members[s] || []).push(t);
+                if (!r.clusterOf[t]) r.clusterOf[t] = s;
+            } else if (e.edge_type === 'runs_on') {
+                r.vmTarget[s] = t;
+            } else if (e.edge_type === 'deployed_on' && byId[s].node_type === 'application') {
+                (r.appAnchors[s] = r.appAnchors[s] || []).push(t);
+                if (byId[t].node_type === 'vm') (r.vmApps[t] = r.vmApps[t] || []).push(s);
+                else (r.deviceApps[t] = r.deviceApps[t] || []).push(s);
+            }
+        });
+        return r;
+    }
+
+    /* Cluster frame around its member hosts (Mixed mode). Null when a member is
+     * missing or the frame would cut through a card that is not a member. */
+    function clusterFrame(cluster, memberIds, devById, devices) {
+        var hosts = memberIds.map(function(id) { return devById[id]; }).filter(Boolean);
+        if (!hosts.length || hosts.length !== memberIds.length) return null;
+        var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        hosts.forEach(function(h) {
+            x0 = Math.min(x0, h.x); y0 = Math.min(y0, h.y);
+            x1 = Math.max(x1, h.x + NODE_W); y1 = Math.max(y1, h.y + hOf(h));
+        });
+        var f = { x: x0 - FRAME_PAD, y: y0 - FRAME_HEAD, w: x1 - x0 + 2 * FRAME_PAD, h: y1 - y0 + FRAME_HEAD + FRAME_PAD };
+        var member = {};
+        memberIds.forEach(function(id) { member[id] = true; });
+        var blocked = devices.some(function(d) {
+            if (member[d.id]) return false;
+            return d.x < f.x + f.w && d.x + NODE_W > f.x && d.y < f.y + f.h && d.y + hOf(d) > f.y;
+        });
+        return blocked ? null : f;
+    }
+
+    function columnLayout(ar, nodes, edges, devices) {
+        var mixed = ar.state.topologyMode === 'mixed';
+        var byId = {}, devById = {};
+        nodes.forEach(function(n) { byId[n.id] = n; });
+        devices.forEach(function(n) { byId[n.id] = n; devById[n.id] = n; });
+        var rel = relations(nodes, edges, byId);
+        var L = { appX: null, frames: {}, portRank: null };
+        ar._hostingLayout = L;
+
+        var clusters = nodes.filter(function(n) { return n.node_type === 'cluster'; }).sort(nameCmp);
+        var vms = nodes.filter(function(n) { return n.node_type === 'vm'; });
+        var apps = nodes.filter(function(n) { return n.node_type === 'application'; });
+        var free = function(n) { return !savedPos(ar, n); };
+        function restoreSaved(list) {
+            list.forEach(function(n) { var s = savedPos(ar, n); if (s) { n.x = s.x; n.y = s.y; } });
         }
-        function stack(list, x, anchorOf) {
-            list.forEach(function(n) { n._anchor = anchorOf(n); });
-            list.sort(function(a, b) {
-                var aa = a._anchor === undefined ? Infinity : a._anchor;
-                var bb = b._anchor === undefined ? Infinity : b._anchor;
-                return aa !== bb ? aa - bb : (a.name || '').localeCompare(b.name || '');
+
+        /* Host order: Mixed keeps the network layout (top to bottom); Hosting
+         * groups hosts by cluster (clusters by name), then the rest by name. */
+        var hostRank = {};
+        var hostList = devices.slice();
+        if (mixed) {
+            hostList.sort(function(a, b) { return centerOf(a) - centerOf(b) || nameCmp(a, b); });
+        } else {
+            var seen = {}, ordered = [];
+            clusters.forEach(function(c) {
+                (rel.members[c.id] || []).map(function(id) { return byId[id]; }).filter(Boolean).sort(nameCmp)
+                    .forEach(function(h) { if (!seen[h.id]) { seen[h.id] = true; ordered.push(h); } });
             });
-            var cursor = minY - GAP_Y;
-            list.forEach(function(n) {
-                var key = String(n.id);
-                if (saved[key] && saved[key].x !== undefined) {
-                    n.x = saved[key].x; n.y = saved[key].y;
-                    return;
-                }
-                var want = n._anchor !== undefined ? n._anchor - h(n) / 2 : cursor + GAP_Y;
-                n.x = x;
-                n.y = Math.max(want, cursor + GAP_Y);
-                cursor = n.y + h(n);
+            hostList.slice().sort(nameCmp).forEach(function(h) { if (!seen[h.id]) ordered.push(h); });
+            hostList = ordered;
+        }
+        hostList.forEach(function(h, i) { hostRank[h.id] = i; });
+
+        // Mixed: clusters with all member hosts on the map become frames
+        var cardClusters = [];
+        clusters.forEach(function(c) {
+            delete c._frame;
+            var f = mixed && free(c) ? clusterFrame(c, rel.members[c.id] || [], devById, devices) : null;
+            if (f) {
+                c._frame = f;
+                c.x = f.x; c.y = f.y;
+                L.frames[c.id] = true;
+            } else {
+                cardClusters.push(c);
+            }
+        });
+        function clusterKey(c) {
+            var ranks = (rel.members[c.id] || []).map(function(id) { return hostRank[id]; }).filter(finite);
+            return ranks.length ? Math.max.apply(null, ranks) + 0.5 : 1e6 + clusters.indexOf(c);
+        }
+        cardClusters.sort(function(a, b) { return clusterKey(a) - clusterKey(b) || nameCmp(a, b); });
+
+        // Guests grouped by host in host order, cluster-floating guests after the cluster's hosts
+        function guestKey(vm) {
+            var t = byId[rel.vmTarget[vm.id]];
+            if (t && hostRank[t.id] !== undefined) return hostRank[t.id];
+            if (t && t.node_type === 'cluster') return clusterKey(t);
+            return 2e6;
+        }
+        vms.sort(function(a, b) { return guestKey(a) - guestKey(b) || nameCmp(a, b); });
+
+        // Columns
+        var x0 = 50, maxX = -Infinity, minY = Infinity;
+        devices.forEach(function(d) { maxX = Math.max(maxX, d.x + NODE_W); minY = Math.min(minY, d.y); });
+        if (!finite(maxX)) { maxX = 0; minY = 40; }
+        var colCluster, colHost, colGuest;
+        if (mixed) {
+            colCluster = maxX + COL_GAP;
+            colGuest = cardClusters.length ? colCluster + NODE_W + COL_GAP : maxX + COL_GAP;
+        } else {
+            colCluster = x0;
+            colHost = cardClusters.length ? x0 + NODE_W + COL_GAP : x0;
+            colGuest = colHost + NODE_W + COL_GAP;
+            minY = 40;
+        }
+        var colApp = colGuest + NODE_W + COL_GAP;
+        L.appX = colApp;
+
+        // Apps in the column: deployed on a guest or a host on the map; Hosting mode also the rest
+        var anchored = apps.filter(function(a) { return (rel.appAnchors[a.id] || []).length; });
+        var columnApps = mixed ? anchored : apps;
+        var orphanApps = apps.filter(function(a) { return columnApps.indexOf(a) === -1; });
+
+        // Real card heights: port sides depend on x only, so set x first and let the renderer size the cards
+        columnApps.forEach(function(a) { if (free(a)) a.x = colApp; });
+        vms.forEach(function(v) { if (free(v)) v.x = colGuest; });
+        ar._assignPortSides(edges);
+
+        function items(list, wantOf) {
+            return list.filter(free).map(function(n) {
+                var w = wantOf(n);
+                return { n: n, want: w ? w[0] : undefined, w: w ? w[1] : 0 };
             });
         }
+        function anchorCenter(id) {
+            var n = byId[id];
+            if (!n || (n.y === undefined && !n._frame)) return undefined;
+            return centerOf(n);
+        }
+        function meanOf(ids) {
+            return mean(ids.map(anchorCenter).filter(finite));
+        }
+        var inAppColumn = {};
+        columnApps.forEach(function(a) { inAppColumn[a.id] = true; });
 
-        var colCluster = maxX + GAP_X;
-        var colVm = colCluster + CARD_W + GAP_X;
-        var colApp = colVm + CARD_W + GAP_X;
+        function placeHosts() {
+            if (mixed) return;
+            placeColumn(items(hostList, function(h) {
+                var ids = [];
+                vms.forEach(function(v) { if (rel.vmTarget[v.id] === h.id) ids.push(v.id); });
+                (rel.deviceApps[h.id] || []).forEach(function(a) { ids.push(a); });
+                var m = meanOf(ids);
+                return finite(m) ? [m, 1] : (h.y !== undefined ? [centerOf(h), 0.05] : null);
+            }), colHost, minY);
+        }
+        function placeClusters() {
+            placeColumn(items(cardClusters, function(c) {
+                var m = meanOf(rel.members[c.id] || []);
+                if (finite(m)) return [m, 1];
+                m = meanOf(vms.filter(function(v) { return rel.vmTarget[v.id] === c.id; }).map(function(v) { return v.id; }));
+                return finite(m) ? [m, 1] : null;
+            }), colCluster, minY);
+        }
+        function placeGuests(first) {
+            placeColumn(items(vms, function(v) {
+                var appIds = (rel.vmApps[v.id] || []).filter(function(id) { return inAppColumn[id]; });
+                var m = first ? undefined : meanOf(appIds);
+                if (finite(m)) return [m, 1];
+                var a = anchorCenter(rel.vmTarget[v.id]);
+                return finite(a) ? [a, first ? 1 : 0.2] : null;
+            }), colGuest, minY);
+        }
+        function placeApps() {
+            var list = columnApps.filter(free);
+            var col = items(list, function(a) {
+                var m = meanOf(rel.appAnchors[a.id] || []);
+                return finite(m) ? [m, 1] : null;
+            });
+            // Apps with no anchor on the map go below the others
+            var anchoredItems = col.filter(function(it) { return finite(it.want); });
+            var loose = col.filter(function(it) { return !finite(it.want); });
+            placeColumn(anchoredItems, colApp, minY);
+            var bottom = minY;
+            anchoredItems.forEach(function(it) { bottom = Math.max(bottom, it.n.y + hOf(it.n) + ROW_GAP); });
+            loose.forEach(function(it) { it.n.x = colApp; it.n.y = bottom; bottom += hOf(it.n) + ROW_GAP; });
+        }
 
-        stack(hostNodes.filter(function(n) { return n.node_type === 'cluster'; }), colCluster, function(n) {
-            return mean((members[n.id] || []).filter(function(id) { return devById[id]; })
-                .map(function(id) { return center(devById[id]); }));
+        // Start: hosts stacked in order, guests next to their hosts
+        if (!mixed) placeColumn(items(hostList, function() { return null; }), colHost, minY);
+        placeClusters();
+        placeGuests(true);
+        // Applications ordered by the barycentre of the guests / hosts they are deployed on
+        var bary = {};
+        columnApps.forEach(function(a) { bary[a.id] = meanOf(rel.appAnchors[a.id] || []); });
+        columnApps.sort(function(a, b) {
+            var ba = finite(bary[a.id]) ? bary[a.id] : Infinity;
+            var bb = finite(bary[b.id]) ? bary[b.id] : Infinity;
+            if (Math.abs(ba - bb) > 0.01 && ba !== bb) return ba - bb;
+            return nameCmp(a, b);
         });
-        stack(hostNodes.filter(function(n) { return n.node_type === 'vm'; }), colVm, function(n) {
-            var t = vmTarget[n.id];
-            if (devById[t]) return center(devById[t]);
-            if (byId[t] && byId[t].y !== undefined) return center(byId[t]);
-            return undefined;
-        });
-        var vmApps = nodes.filter(function(n) {
-            return n.node_type === 'application' && appVms[n.id] && !appOnDevice[n.id];
-        });
-        stack(vmApps, colApp, function(n) {
-            return mean(appVms[n.id].filter(function(id) { return byId[id]; }).map(function(id) { return center(byId[id]); }));
-        });
+        placeApps();
+        for (var it = 0; it < 4; it++) {
+            placeGuests(false);
+            placeApps();
+            placeHosts();
+            placeClusters();
+        }
+        placeGuests(false);
+        placeApps();
+        closeGaps(mixed, nodes, devices, edges, free);
+        restoreSaved(nodes);
 
-        // Apps with no visible host: keep them right of the new columns
-        var shift = (colApp + 220 + GAP_X) - (maxX220 + 30 + 220 + 80);
-        nodes.forEach(function(n) {
-            if (n.node_type !== 'application' || appVms[n.id] || appOnDevice[n.id]) return;
-            if (saved[String(n.id)] && saved[String(n.id)].x !== undefined) return;
-            if (n.x !== undefined && shift > 0) n.x += shift;
+        // Mixed: apps with nothing to anchor to stay where the upstream layout put them,
+        // moved right of the dependency gutter
+        if (mixed && orphanApps.length) {
+            var gutterW = LANE_START + LANE_GAP * edges.filter(function(e) { return e.edge_type === 'dependency'; }).length;
+            var minOrphan = Infinity;
+            orphanApps.forEach(function(a) { if (free(a) && finite(a.x)) minOrphan = Math.min(minOrphan, a.x); });
+            var shift = colApp + APP_W + Math.min(gutterW, 240) + COL_GAP - minOrphan;
+            if (finite(shift)) {
+                orphanApps.forEach(function(a) { if (free(a) && finite(a.x)) a.x += shift; });
+            }
+        }
+    }
+
+    /* Groups that do not share a host (e.g. a cloud cluster) settle wherever their
+     * own cards agree: move each group up to just below the groups above it.
+     * Groups holding a network device (Mixed mode) stay where they are. */
+    function closeGaps(mixed, nodes, devices, edges, free) {
+        var parent = {};
+        function find(id) { while (parent[id] !== id) { parent[id] = parent[parent[id]]; id = parent[id]; } return id; }
+        var all = nodes.concat(devices);
+        all.forEach(function(n) { parent[n.id] = n.id; });
+        edges.forEach(function(e) {
+            if (e.edge_type === 'dependency' || e.edge_type === 'cable') return;
+            var s = idOf(e.source), t = idOf(e.target);
+            if (parent[s] === undefined || parent[t] === undefined) return;
+            parent[find(s)] = find(t);
+        });
+        var groups = {};
+        all.forEach(function(n) {
+            var fixed = mixed ? devices.indexOf(n) !== -1 : false;
+            if (!fixed && (!free(n) || !finite(n.y) || n._frame)) return;
+            var k = find(n.id);
+            var g = groups[k] = groups[k] || { nodes: [], top: Infinity, bottom: -Infinity, fixed: false };
+            g.fixed = g.fixed || fixed;
+            if (!fixed) g.nodes.push(n);
+            g.top = Math.min(g.top, n.y);
+            g.bottom = Math.max(g.bottom, n.y + hOf(n));
+        });
+        var list = Object.keys(groups).map(function(k) { return groups[k]; })
+            .sort(function(a, b) { return a.top - b.top || a.bottom - b.bottom; });
+        var floor = -Infinity;
+        list.forEach(function(g) {
+            var limit = floor + COMP_GAP;
+            if (!g.fixed && finite(floor) && g.top > limit) {
+                var dy = g.top - limit;
+                g.nodes.forEach(function(n) { n.y -= dy; });
+                g.bottom -= dy;
+            }
+            floor = Math.max(floor, g.bottom);
+        });
+    }
+
+    // Mixed mode (AppRenderer.renderOverlay): network devices are already placed
+    H.layoutOverlay = function(ar, nodes, edges, deviceNodes) {
+        ar._hostingLayout = null;
+        if (!nodes.some(H.isHostingNode)) return;
+        var devices = (deviceNodes || []).filter(function(n) { return finite(n.x) && finite(n.y); });
+        columnLayout(ar, nodes, edges, devices);
+    };
+
+    // Hosting mode (AppRenderer.render, after the dagre layout)
+    H.layoutHosting = function(ar, nodes, edges) {
+        ar._hostingLayout = null;
+        if (ar.state.topologyMode !== 'hosting') return;
+        var devices = nodes.filter(function(n) { return n.node_type === 'device'; });
+        var rest = nodes.filter(function(n) { return n.node_type !== 'device'; });
+        columnLayout(ar, rest, edges, devices);
+    };
+
+    /* ── Dependency gutter: app → app lines run right of the application column ── */
+
+    // Both ends in the application column (not moved away by a drag)
+    H.inGutter = function(ar, sn, tn, e) {
+        var L = ar._hostingLayout;
+        if (!L || L.appX === null || e.edge_type !== 'dependency') return false;
+        if (sn.node_type !== 'application' || tn.node_type !== 'application') return false;
+        return Math.abs(sn.x - L.appX) < 0.5 && Math.abs(tn.x - L.appX) < 0.5;
+    };
+
+    // After AppRenderer._assignPortSides: gutter ports ordered by the other end, lanes assigned
+    H.afterPortSides = function(ar, edges) {
+        var L = ar._hostingLayout;
+        if (!L) return;
+        var gutter = [], other = {};
+        edges.forEach(function(e) {
+            var sn = ar._byId[idOf(e.source)], tn = ar._byId[idOf(e.target)];
+            if (!sn || !tn || !H.inGutter(ar, sn, tn, e)) return;
+            gutter.push(e);
+            if (e.source_port) other[e.source_port] = tn;
+            if (e.target_port) other[e.target_port] = sn;
+        });
+        var ready = gutter.every(function(e) {
+            return finite(ar._byId[idOf(e.source)].y) && finite(ar._byId[idOf(e.target)].y);
+        });
+        // Port order fixed once, when the cards have their final place (labels are painted once)
+        if (!L.portRank && ready && gutter.length) {
+            L.portRank = {};
+            ar._nodes.forEach(function(n) {
+                if (n.node_type !== 'application') return;
+                n._portsR.slice().sort(function(a, b) {
+                    var ya = other[a.id] ? centerOf(other[a.id]) : -Infinity;
+                    var yb = other[b.id] ? centerOf(other[b.id]) : -Infinity;
+                    return ya - yb || String(a.id).localeCompare(String(b.id));
+                }).forEach(function(p, i) { L.portRank[p.id] = i; });
+            });
+        }
+        ar._nodes.forEach(function(n) {
+            if (n.node_type !== 'application') return;
+            n._portsR.forEach(function(p) { p._gutter = !!other[p.id]; });
+            if (!L.portRank || !n._portsR.some(function(p) { return p._gutter; })) return;
+            n._portsR.sort(function(a, b) {
+                var ra = L.portRank[a.id], rb = L.portRank[b.id];
+                return (ra === undefined ? 1e6 : ra) - (rb === undefined ? 1e6 : rb);
+            });
+            n._portsR.forEach(function(p, i) { p._y = PORT_TOP + i * PORT_STEP + PORT_HALF; });
+        });
+        if (!ready) return;
+
+        // Lanes: shortest spans nearest the cards, a lane holds spans that do not overlap
+        var spans = gutter.map(function(e) {
+            var a = endY(ar, e, 'source'), b = endY(ar, e, 'target');
+            return { e: e, lo: Math.min(a, b), hi: Math.max(a, b) };
+        }).sort(function(a, b) {
+            return (a.hi - a.lo) - (b.hi - b.lo) || a.lo - b.lo || String(a.e.id).localeCompare(String(b.e.id));
+        });
+        var lanes = [];
+        spans.forEach(function(s) {
+            for (var i = 0; ; i++) {
+                lanes[i] = lanes[i] || [];
+                var clash = lanes[i].some(function(o) { return s.lo < o.hi + 6 && o.lo < s.hi + 6; });
+                if (!clash) { lanes[i].push(s); s.e._lane = i; break; }
+            }
+        });
+        L.lanes = lanes.length;
+    };
+
+    function endY(ar, e, side) {
+        var n = ar._byId[idOf(e[side])];
+        var py = ar._portY(e[side + '_port']);
+        return n.y + (py !== null ? py : hOf(n) / 2);
+    }
+
+    function gutterPath(ar, e) {
+        var L = ar._hostingLayout;
+        var x0 = L.appX + APP_W;
+        var gx = x0 + LANE_START + (e._lane || 0) * LANE_GAP;
+        var sy = endY(ar, e, 'source'), ty = endY(ar, e, 'target');
+        var dy = ty - sy, sign = dy > 0 ? 1 : -1;
+        var r = Math.min(5, Math.abs(dy) / 2);
+        if (r < 1) return 'M' + x0 + ',' + sy + ' L' + gx + ',' + sy + ' L' + gx + ',' + ty + ' L' + x0 + ',' + ty;
+        return 'M' + x0 + ',' + sy
+            + ' L' + (gx - r) + ',' + sy
+            + ' Q' + gx + ',' + sy + ' ' + gx + ',' + (sy + r * sign)
+            + ' L' + gx + ',' + (ty - r * sign)
+            + ' Q' + gx + ',' + ty + ' ' + (gx - r) + ',' + ty
+            + ' L' + x0 + ',' + ty;
+    }
+
+    /* AppRenderer._edgePath hook: gutter routes and lines to cluster frames.
+     * Returns null to keep the renderer's own routing. */
+    H.edgePath = function(ar, e) {
+        if (!ar._hostingLayout) return null;
+        var sn = ar._byId[idOf(e.source)], tn = ar._byId[idOf(e.target)];
+        if (!sn || !tn || !finite(sn.x) || !finite(tn.x)) return null;
+        if (H.inGutter(ar, sn, tn, e)) return gutterPath(ar, e);
+        if (!H.isHostingEdge(e)) return null;
+        // A frame already shows which hosts belong to the cluster
+        if (e.edge_type === 'cluster_member' && sn._frame) return '';
+        var f = tn._frame;
+        if (!f) return null;
+        // Guest → cluster frame: short line into the frame's right edge
+        var right = sn.x > f.x + f.w / 2;
+        var sx = right ? sn.x : sn.x + wOf(sn);
+        var sy = sn.y + hOf(sn) / 2;
+        var tx = right ? f.x + f.w : f.x;
+        var ty = Math.max(f.y + FRAME_HEAD / 2, Math.min(f.y + f.h - 12, sy));
+        var cp = Math.max(Math.abs(sx - tx) * 0.45, 30) * (right ? -1 : 1);
+        return 'M' + sx + ',' + sy + ' C' + (sx + cp) + ',' + sy + ' ' + (tx - cp) + ',' + ty + ' ' + tx + ',' + ty;
+    };
+
+    // Connector dots follow the drawn path (gutter and frame routes end elsewhere)
+    H.redrawDots = function(ar) {
+        if (!ar._hostingLayout || !ar._lines) return;
+        var layer = ar.base.g.select('.edge-layer');
+        layer.selectAll('.aedge-dot').remove();
+        ar._lines.each(function(e) {
+            var len = this.getTotalLength ? this.getTotalLength() : 0;
+            if (!len) return;
+            var a = this.getPointAtLength(0), b = this.getPointAtLength(len);
+            var color = e.color || '#22d3ee';
+            [a, b].forEach(function(p) {
+                layer.append('circle').attr('class', 'aedge-dot')
+                    .attr('cx', p.x).attr('cy', p.y).attr('r', 3)
+                    .attr('fill', color).attr('opacity', 0.85);
+            });
         });
     };
+
+    // Gutter ports sit on the right edge: mark direction on each row
+    function relabelGutterPorts(layer) {
+        layer.selectAll('.acard').each(function(d) {
+            if (!d || !d._portsR || !d._portsR.some(function(p) { return p._gutter; })) return;
+            var g = d3.select(this);
+            var outs = 0, ins = 0;
+            g.selectAll('text.aport-out').each(function(_, i) {
+                var p = d._portsR[i];
+                if (!p || !p._gutter) return;
+                var out = p.port_class === 'dep-outgoing';
+                if (out) outs++; else ins++;
+                d3.select(this).text((out ? '→ ' : '← ') + trunc(p.name, 13))
+                    .classed('aport-gutter-out', out).classed('aport-gutter-in', !out);
+            });
+            var hdr = outs && ins ? '→ USES · ← USED BY' : outs ? 'DEPENDS ON →' : '← NEEDED BY';
+            g.selectAll('text.aport-section-hdr').filter(function() {
+                return d3.select(this).attr('text-anchor') === 'end';
+            }).text(hdr);
+        });
+    }
+
+    /* ── Cluster frames (Mixed mode) ── */
+
+    function paintFrames(ar, frames) {
+        var edgeLayer = ar.base.g.select('.edge-layer');
+        var fl = edgeLayer.insert('g', ':first-child').attr('class', 'hosting-frame-layer');
+        var cards = fl.selectAll('.hcard')
+            .data(frames, function(d) { return d.id; })
+            .enter().append('g')
+            .attr('class', 'hcard hcard-cluster hcard-frame')
+            .attr('transform', function(d) { return 'translate(' + d._frame.x + ',' + d._frame.y + ')'; });
+        cards.each(function(d) {
+            var g = d3.select(this);
+            var f = d._frame;
+            g.append('rect').attr('class', 'hcard-bg')
+                .attr('width', f.w).attr('height', f.h).attr('rx', 8);
+            g.append('rect').attr('class', 'hframe-head')
+                .attr('width', f.w).attr('height', FRAME_HEAD - 4).attr('rx', 8);
+            g.append('text').attr('class', 'hcard-icon').attr('x', 8).attr('y', 15).text('▦');
+            var name = g.append('text').attr('class', 'hcard-name').attr('x', 22).attr('y', 15)
+                .text(trunc(d.name, 20));
+            var nameW = name.node().getComputedTextLength ? name.node().getComputedTextLength() : 0;
+            var sub = [d.cluster_type, d.member_count === 1 ? '1 host' : (d.member_count || 0) + ' hosts']
+                .filter(Boolean).join(' · ');
+            var room = Math.floor((f.w - 22 - nameW - 24) / 5);
+            if (room > 4) {
+                g.append('text').attr('class', 'hcard-sub').attr('x', 22 + nameW + 6).attr('y', 15)
+                    .text(trunc(sub, room));
+            }
+            g.append('circle').attr('class', 'hcard-status')
+                .attr('cx', f.w - 10).attr('cy', 11).attr('r', 3.5)
+                .attr('fill', App.statusColor(d.status_value));
+            var hs = d.host_status;
+            if (hs === 'down' || hs === 'degraded' || hs === 'isolated') {
+                g.append('text').attr('class', 'hcard-health hcard-health-' + hs)
+                    .attr('x', f.w - 18).attr('y', 14).attr('text-anchor', 'end').text(hs.toUpperCase());
+            }
+            g.append('title').attr('class', 'hcard-tip')
+                .text(d.name + '\n' + H.subtitle(d) + '\nCluster: frame around its member hosts');
+        });
+        // The frame follows its hosts: no dragging it away
+        cards.on('mousedown.hframe touchstart.hframe', function(ev) { ev.stopImmediatePropagation(); });
+        return cards;
+    }
+
+    // Mixed mode: a host dragged by the network renderer takes its cluster frame along
+    function refitFrames(data) {
+        var ar = H.appRenderer;
+        if (!ar || !ar._hostingLayout || !ar._nodes) return;
+        ar._nodes.forEach(function(c) {
+            if (!c._frame) return;
+            var ids = (H.state.edges || []).filter(function(e) {
+                return e.edge_type === 'cluster_member' && idOf(e.source) === c.id;
+            }).map(function(e) { return idOf(e.target); });
+            if (ids.indexOf(data.id) === -1) return;
+            var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+            ids.forEach(function(id) {
+                var h = ar._byId[id];
+                if (!h) return;
+                var hx = id === data.id ? data.x : h.x, hy = id === data.id ? data.y : h.y;
+                x0 = Math.min(x0, hx); y0 = Math.min(y0, hy);
+                x1 = Math.max(x1, hx + NODE_W); y1 = Math.max(y1, hy + hOf(h));
+            });
+            if (!finite(x0)) return;
+            var f = c._frame;
+            f.x = x0 - FRAME_PAD; f.y = y0 - FRAME_HEAD;
+            f.w = x1 - x0 + 2 * FRAME_PAD; f.h = y1 - y0 + FRAME_HEAD + FRAME_PAD;
+            c.x = f.x; c.y = f.y;
+            var g = d3.selectAll('#topology-svg .hcard-frame').filter(function(d) { return d && d.id === c.id; });
+            g.attr('transform', 'translate(' + f.x + ',' + f.y + ')');
+            g.select('.hcard-bg').attr('width', f.w).attr('height', f.h);
+            g.select('.hframe-head').attr('width', f.w);
+            g.select('.hcard-status').attr('cx', f.w - 10);
+        });
+    }
 
     /* ── Sidebar ── */
 
