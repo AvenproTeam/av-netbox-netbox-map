@@ -1993,7 +1993,7 @@ class AppTopologyDataView(LoginRequiredMixin, View):
                 related_ids = {focus_pk}
                 # Upstream: what this app depends on (and recurse)
                 queue = [focus_pk]
-                for _ in range(10):  # max depth
+                for _depth in range(10):  # max depth
                     targets = set(ApplicationDependency.objects.filter(
                         source_application_id__in=queue
                     ).values_list('target_application_id', flat=True))
@@ -2004,7 +2004,7 @@ class AppTopologyDataView(LoginRequiredMixin, View):
                     queue = list(new)
                 # Downstream: what depends on this app (and recurse)
                 queue = [focus_pk]
-                for _ in range(10):
+                for _depth in range(10):
                     sources = set(ApplicationDependency.objects.filter(
                         target_application_id__in=queue
                     ).values_list('source_application_id', flat=True))
