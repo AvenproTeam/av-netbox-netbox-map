@@ -2,7 +2,7 @@ import logging
 
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import ProtectedError
-from django.db.models.signals import post_save, pre_delete, pre_save
+from django.db.models.signals import post_migrate, post_save, pre_delete, pre_save
 from django.dispatch import receiver
 
 from .models import CustomMarkerType, FloorPlanTile, MapMarker
@@ -167,3 +167,15 @@ def protect_custom_marker_type_in_use(sender, instance, **kwargs):
             f'it is still referenced by {len(referencing)} object(s).',
             referencing,
         )
+
+
+@receiver(post_migrate)
+def create_vm_failover_field(sender, **kwargs):
+    """Create the VM "failover mode" custom field (no migration file; see hosting.py)."""
+    if getattr(sender, 'name', None) != 'netbox_map':
+        return
+    from .hosting import ensure_vm_failover_field
+    try:
+        ensure_vm_failover_field()
+    except Exception:
+        logger.exception('Could not create the VM failover mode custom field')

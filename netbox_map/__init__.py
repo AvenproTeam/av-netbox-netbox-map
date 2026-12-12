@@ -19,6 +19,11 @@ class MapConfig(PluginConfig):
         # (down as soon as one member host is down).
         'hosting_view': False,
         'cluster_failure_mode': 'ha',
+        # VM custom field (select: ha / manual / pinned) telling what happens to
+        # a VM when its host fails. Created on `migrate` unless
+        # `manage_vm_failover_field` is False; read whenever it exists.
+        'vm_failover_field': 'failover_mode',
+        'manage_vm_failover_field': True,
     }
 
     def ready(self):

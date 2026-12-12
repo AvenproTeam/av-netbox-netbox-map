@@ -490,3 +490,229 @@ class TopologyImpactViewTest(HostingTestData, TestCase):
         data = self.client.get(self.url, {'node': f'app-{self.app_loose.pk}'}).json()
         self.assertEqual(data['down'], [f'app-{self.app_loose.pk}', f'app-{dependent.pk}'])
         self.assertEqual(data['degraded'], [])
+
+
+def _plugin_config(**overrides):
+    config = {**settings.PLUGINS_CONFIG}
+    config['netbox_map'] = {**config.get('netbox_map', {}), **overrides}
+    return config
+
+
+class FailoverFieldTest(TestCase):
+
+    def _run_handler(self):
+        from django.apps import apps
+
+        from netbox_map.signals import create_vm_failover_field
+        create_vm_failover_field(sender=apps.get_app_config('netbox_map'))
+
+    def test_created_on_migrate_and_idempotent(self):
+        from extras.models import CustomField, CustomFieldChoiceSet
+
+        # post_migrate already ran when the test database was set up
+        field = CustomField.objects.get(name='failover_mode')
+        self._run_handler()
+        self._run_handler()
+        self.assertEqual(CustomField.objects.filter(name='failover_mode').count(), 1)
+        self.assertEqual(CustomFieldChoiceSet.objects.filter(name=hosting.FAILOVER_CHOICE_SET_NAME).count(), 1)
+        field.refresh_from_db()
+        self.assertEqual(field.label, 'Failover mode')
+        self.assertEqual(field.group_name, 'Hosting')
+        self.assertEqual(field.type, 'select')
+        self.assertFalse(field.required)
+        self.assertIsNone(field.default)
+        self.assertEqual([list(c) for c in field.choice_set.extra_choices], hosting.FAILOVER_CHOICES)
+        self.assertEqual(
+            [(ot.app_label, ot.model) for ot in field.object_types.all()], [('virtualization', 'virtualmachine')],
+        )
+
+    def test_admin_edits_are_kept(self):
+        from extras.models import CustomField
+
+        field = hosting.ensure_vm_failover_field()
+        field.label = 'Edited'
+        field.save()
+        choice_set = field.choice_set
+        choice_set.extra_choices = [['ha', 'Edited HA']]
+        choice_set.save()
+        self._run_handler()
+        field = CustomField.objects.get(pk=field.pk)
+        self.assertEqual(field.label, 'Edited')
+        self.assertEqual([list(c) for c in field.choice_set.extra_choices], [['ha', 'Edited HA']])
+
+    def test_recreated_with_custom_name(self):
+        from extras.models import CustomField
+
+        with self.settings(PLUGINS_CONFIG=_plugin_config(vm_failover_field='ha_mode')):
+            self._run_handler()
+        self.assertTrue(CustomField.objects.filter(name='ha_mode').exists())
+
+    def test_not_managed(self):
+        from extras.models import CustomField
+
+        CustomField.objects.filter(name='failover_mode').delete()
+        with self.settings(PLUGINS_CONFIG=_plugin_config(manage_vm_failover_field=False)):
+            self._run_handler()
+            self.assertIsNone(hosting.ensure_vm_failover_field())
+        self.assertFalse(CustomField.objects.filter(name='failover_mode').exists())
+
+
+class FailoverModeTest(HostingTestData, TestCase):
+    """VMs in cluster PVE (pve-1..3); "hosted" VMs currently run on pve-1."""
+
+    def vm(self, mode=None, hosted=True):
+        data = {'failover_mode': mode} if mode else {}
+        vm = VirtualMachine.objects.create(
+            name=f'vm-{mode or "unset"}-{"hosted" if hosted else "floating"}',
+            cluster=self.cluster, device=self.pve[0] if hosted else None, custom_field_data=data,
+        )
+        app = Application.objects.create(name=f'App on {vm.name}')
+        self.deploy(app, vm)
+        return vm, app
+
+    def impact(self, *failed, mode='ha'):
+        return hosting.compute_impact(set(failed), self.graph(), mode)
+
+    def status(self, result, node):
+        node_id = node if isinstance(node, str) else f'{"vm" if isinstance(node, VirtualMachine) else "app"}-{node.pk}'
+        if node_id in result['down']:
+            return 'down'
+        return 'degraded' if node_id in result['degraded'] else None
+
+    def test_vm_mode_helpers(self):
+        vm, _app = self.vm('manual')
+        self.assertEqual(hosting.vm_failover_mode(vm), 'manual')
+        self.assertIsNone(hosting.vm_failover_mode(self.vm_ha))
+        vm.custom_field_data = {'failover_mode': 'bogus'}
+        self.assertIsNone(hosting.vm_failover_mode(vm))
+        eff = hosting.effective_failover_mode
+        self.assertEqual(eff(None, hosting.PLACEMENT_PINNED), 'pinned')
+        self.assertEqual(eff(None, hosting.PLACEMENT_CLUSTER, 'ha'), 'ha')
+        self.assertEqual(eff(None, hosting.PLACEMENT_CLUSTER, 'strict'), 'pinned')
+        self.assertEqual(eff('ha', hosting.PLACEMENT_PINNED), 'ha')
+        self.assertEqual(eff('pinned', hosting.PLACEMENT_CLOUD), 'cloud')
+        self.assertEqual(eff('ha', hosting.PLACEMENT_UNPLACED), 'unplaced')
+
+    def test_ha_with_host(self):
+        vm, app = self.vm('ha')
+        result = self.impact(f'device-{self.pve[0].pk}')
+        self.assertEqual(self.status(result, vm), 'degraded')
+        self.assertEqual(self.status(result, app), 'degraded')  # HA restart elsewhere: degraded, not down
+        self.assertEqual(result['reasons'][f'vm-{vm.pk}'], ['pve-1'])
+        self.assertIsNone(self.status(self.impact(f'device-{self.pve[1].pk}'), vm))  # other member: no effect
+        result = self.impact(*[f'device-{d.pk}' for d in self.pve])
+        self.assertEqual(self.status(result, vm), 'down')
+        self.assertEqual(self.status(result, app), 'down')
+
+    def test_ha_without_host(self):
+        vm, app = self.vm('ha', hosted=False)
+        self.assertEqual(self.status(self.impact(f'device-{self.pve[0].pk}', mode='strict'), vm), 'degraded')
+        self.assertEqual(self.status(self.impact(*[f'device-{d.pk}' for d in self.pve]), app), 'down')
+
+    def test_manual_with_host(self):
+        vm, app = self.vm('manual')
+        dependent = Application.objects.create(name='Hard Dependent')
+        ApplicationDependency.objects.create(
+            source_application=dependent, target_application=app, dependency_type='hard',
+        )
+        result = self.impact(f'device-{self.pve[0].pk}')
+        self.assertEqual(self.status(result, vm), 'down')
+        self.assertEqual(self.status(result, app), 'down')
+        self.assertEqual(self.status(result, dependent), 'down')
+        self.assertEqual(result['recoverable'], {f'vm-{vm.pk}', f'app-{app.pk}', f'app-{dependent.pk}'})
+        result = self.impact(*[f'device-{d.pk}' for d in self.pve])
+        self.assertEqual(self.status(result, vm), 'down')
+        self.assertEqual(result['recoverable'], set())
+
+    def test_manual_without_host(self):
+        vm, app = self.vm('manual', hosted=False)
+        result = self.impact(f'device-{self.pve[2].pk}')
+        self.assertEqual(self.status(result, vm), 'down')
+        self.assertIn(f'vm-{vm.pk}', result['recoverable'])
+        self.assertIn(f'app-{app.pk}', result['recoverable'])
+        result = self.impact(*[f'device-{d.pk}' for d in self.pve])
+        self.assertNotIn(f'vm-{vm.pk}', result['recoverable'])
+
+    def test_pinned_with_and_without_host(self):
+        hosted, _app = self.vm('pinned')
+        floating, _app = self.vm('pinned', hosted=False)
+        result = self.impact(f'device-{self.pve[0].pk}')
+        self.assertEqual(self.status(result, hosted), 'down')
+        self.assertEqual(self.status(result, floating), 'down')
+        self.assertEqual(result['recoverable'], set())
+        result = self.impact(f'device-{self.pve[1].pk}')
+        self.assertIsNone(self.status(result, hosted))
+        self.assertEqual(self.status(result, floating), 'down')
+
+    def test_replica_with_degraded_ha_vm(self):
+        vm, app = self.vm('ha')
+        self.deploy(app, self.vm_pinned, role='replica')
+        result = self.impact(f'device-{self.pve[0].pk}')
+        self.assertEqual(self.status(result, app), 'degraded')
+
+    def test_cloud_ignores_mode(self):
+        VirtualMachine.objects.filter(pk=self.vm_cloud.pk).update(custom_field_data={'failover_mode': 'pinned'})
+        result = self.impact(*[f'device-{d.pk}' for d in Device.objects.all()])
+        self.assertIsNone(self.status(result, self.vm_cloud))
+        self.assertIsNone(self.status(result, self.app_cloud))
+
+    def test_missing_field_falls_back_to_inference(self):
+        vm, app = self.vm('ha')
+        with self.settings(PLUGINS_CONFIG=_plugin_config(vm_failover_field='no_such_field')):
+            graph = self.graph()
+            node = next(n for n in graph['nodes'] if n['id'] == f'vm-{vm.pk}')
+            self.assertIsNone(node['failover_mode'])
+            self.assertEqual(node['failover_mode_effective'], 'pinned')
+            result = hosting.compute_impact({f'device-{self.pve[0].pk}'}, graph, 'ha')
+        self.assertEqual(self.status(result, vm), 'down')
+        self.assertFalse(any(e['edge_type'] == 'failover_to' for e in graph['edges']))
+
+    def test_graph_output(self):
+        ha_vm, _app = self.vm('ha')
+        manual_vm, _app = self.vm('manual')
+        unset_vm, _app = self.vm()
+        graph = self.graph()
+        by_id = {n['id']: n for n in graph['nodes']}
+        edges = {(e['edge_type'], e['source'], e['target']) for e in graph['edges']}
+        dev, cl = f'device-{self.pve[0].pk}', f'cluster-{self.cluster.pk}'
+
+        self.assertEqual(by_id[f'vm-{ha_vm.pk}']['failover_mode'], 'ha')
+        self.assertEqual(by_id[f'vm-{ha_vm.pk}']['failover_mode_effective'], 'ha')
+        self.assertEqual(by_id[f'vm-{ha_vm.pk}']['host_device_id'], self.pve[0].pk)
+        self.assertEqual(by_id[f'vm-{unset_vm.pk}']['failover_mode'], None)
+        self.assertEqual(by_id[f'vm-{unset_vm.pk}']['failover_mode_effective'], 'pinned')
+        self.assertEqual(by_id[f'vm-{self.vm_cloud.pk}']['failover_mode_effective'], 'cloud')
+        self.assertEqual(by_id[f'vm-{self.vm_loose.pk}']['failover_mode_effective'], 'unplaced')
+
+        for vm in (ha_vm, manual_vm, unset_vm):
+            self.assertIn(('runs_on', f'vm-{vm.pk}', dev), edges)
+        self.assertIn(('failover_to', f'vm-{ha_vm.pk}', cl), edges)
+        self.assertNotIn(('failover_to', f'vm-{manual_vm.pk}', cl), edges)
+        self.assertNotIn(('failover_to', f'vm-{unset_vm.pk}', cl), edges)
+        self.assertIn(cl, by_id)
+        for d in self.pve:
+            self.assertIn(('cluster_member', cl, f'device-{d.pk}'), edges)
+
+    def test_failover_to_brings_in_cluster(self):
+        """A hosted HA VM alone still gets its cluster node and members."""
+        ApplicationDeployment.objects.exclude(host_type=self.vm_ct, host_id=self.vm_pinned.pk).delete()
+        VirtualMachine.objects.filter(pk=self.vm_pinned.pk).update(
+            cluster=self.cluster, device=self.pve[0], custom_field_data={'failover_mode': 'ha'},
+        )
+        graph = hosting.build_hosting_graph(ApplicationDeployment.objects.select_related('application'), 'ha')
+        ids = {n['id'] for n in graph['nodes']}
+        expected = {f'vm-{self.vm_pinned.pk}', f'cluster-{self.cluster.pk}', *(f'device-{d.pk}' for d in self.pve)}
+        self.assertEqual(ids, expected)
+        self.assertEqual(
+            sorted(e['edge_type'] for e in graph['edges']),
+            ['cluster_member'] * 3 + ['deployed_on', 'failover_to', 'runs_on'],
+        )
+
+    def test_impact_view_recoverable(self):
+        vm, app = self.vm('manual')
+        self.client.force_login(User.objects.create_user(username='failover-user'))
+        data = self.client.get(
+            reverse('plugins:netbox_map:topology_impact'), {'node': f'device-{self.pve[0].pk}'},
+        ).json()
+        self.assertEqual(data['recoverable'], [f'app-{app.pk}', f'vm-{vm.pk}'])
+        self.assertIn(f'vm-{vm.pk}', data['down'])

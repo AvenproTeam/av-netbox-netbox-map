@@ -11,6 +11,12 @@ Pure helpers (no views) used by the application topology endpoints:
 - ``compute_impact(failed_node_ids, graph)`` propagates a failure through
   the hosting chain and the app->app dependency graph.
 
+A VM's optional "failover mode" custom field (``ha`` / ``manual`` /
+``pinned``, created by ``ensure_vm_failover_field``) separates where the VM
+runs now (``vm.device``) from what happens when that host fails. Without it
+the mode is inferred: device set = pinned, cluster only = per
+``cluster_failure_mode``.
+
 ``classify_by_roles`` and ``cascade_dependencies`` hold the primary /
 replica / standby rules and the app->app cascade shared with
 ``AppTopologyDataView``.
@@ -40,10 +46,13 @@ __all__ = (
     'classify_by_roles',
     'compute_impact',
     'device_node',
+    'effective_failover_mode',
+    'ensure_vm_failover_field',
     'get_cluster_failure_mode',
     'impact_for_nodes',
     'parse_node_id',
     'resolve_placement',
+    'vm_failover_mode',
 )
 
 # Object statuses (Device and VirtualMachine) that count as "host is down".
@@ -60,6 +69,17 @@ CLUSTER_FAILURE_HA = 'ha'
 CLUSTER_FAILURE_STRICT = 'strict'
 CLUSTER_FAILURE_MODES = (CLUSTER_FAILURE_HA, CLUSTER_FAILURE_STRICT)
 
+FAILOVER_HA = 'ha'
+FAILOVER_MANUAL = 'manual'
+FAILOVER_PINNED = 'pinned'
+FAILOVER_MODES = (FAILOVER_HA, FAILOVER_MANUAL, FAILOVER_PINNED)
+FAILOVER_CHOICE_SET_NAME = 'VM failover modes'
+FAILOVER_CHOICES = [
+    [FAILOVER_HA, 'HA (automatic restart on another host)'],
+    [FAILOVER_MANUAL, 'Manual (can be restarted on another host by hand)'],
+    [FAILOVER_PINNED, 'Pinned (bound to its host)'],
+]
+
 NODE_PREFIXES = ('app', 'vm', 'device', 'cluster')
 
 Placement = namedtuple('Placement', ('kind', 'device_id', 'cluster_id'))
@@ -74,11 +94,89 @@ def _vm_has_type():
     return True
 
 
-def get_cluster_failure_mode():
+def _plugin_setting(name, default):
     from netbox.plugins import get_plugin_config
 
-    mode = get_plugin_config('netbox_map', 'cluster_failure_mode', CLUSTER_FAILURE_HA)
+    return get_plugin_config('netbox_map', name, default)
+
+
+def get_cluster_failure_mode():
+    mode = _plugin_setting('cluster_failure_mode', CLUSTER_FAILURE_HA)
     return mode if mode in CLUSTER_FAILURE_MODES else CLUSTER_FAILURE_HA
+
+
+def get_failover_field_name():
+    return _plugin_setting('vm_failover_field', 'failover_mode') or ''
+
+
+def ensure_vm_failover_field():
+    """
+    Create the VM failover mode custom field and its choice set if missing.
+
+    Called from a ``post_migrate`` handler, so no migration file is needed.
+    Idempotent: an existing field or choice set (possibly edited by an admin)
+    is left untouched; nothing is ever deleted. Skipped when the
+    ``manage_vm_failover_field`` setting is False. Returns the field or None.
+    """
+    if not _plugin_setting('manage_vm_failover_field', True):
+        return None
+    name = get_failover_field_name()
+    if not name:
+        return None
+
+    from core.models import ObjectType
+    from extras.choices import CustomFieldTypeChoices
+    from extras.models import CustomField, CustomFieldChoiceSet
+
+    field = CustomField.objects.filter(name=name).first()
+    if field is not None:
+        return field
+    choice_set, _created = CustomFieldChoiceSet.objects.get_or_create(
+        name=FAILOVER_CHOICE_SET_NAME,
+        defaults={
+            'extra_choices': FAILOVER_CHOICES,
+            'description': 'What happens to a VM when its host fails (netbox-map)',
+        },
+    )
+    field, created = CustomField.objects.get_or_create(
+        name=name,
+        defaults={
+            'label': 'Failover mode',
+            'group_name': 'Hosting',
+            'type': CustomFieldTypeChoices.TYPE_SELECT,
+            'choice_set': choice_set,
+            'required': False,
+            'description': 'What happens to this VM when its host fails (used by netbox-map impact analysis)',
+        },
+    )
+    if created:
+        field.object_types.set([ObjectType.objects.get_for_model(VirtualMachine)])
+    return field
+
+
+def vm_failover_mode(vm, field_name=None):
+    """Explicit failover mode of a VM, or None when unset, invalid or the field does not exist."""
+    if field_name is None:
+        field_name = get_failover_field_name()
+    value = (vm.custom_field_data or {}).get(field_name) if field_name else None
+    return value if value in FAILOVER_MODES else None
+
+
+def effective_failover_mode(explicit, placement_kind, cluster_failure_mode=CLUSTER_FAILURE_HA):
+    """
+    Failover behaviour after inference: ``ha``, ``manual``, ``pinned``,
+    ``cloud`` or ``unplaced``. Cloud and unplaced VMs keep that kind whatever
+    the explicit mode (no physical host to fail). Unset mode: a VM with a
+    device is pinned; a VM floating in a cluster is ``ha`` or, with
+    ``cluster_failure_mode="strict"``, ``pinned`` (down when any member is down).
+    """
+    if placement_kind in (PLACEMENT_CLOUD, PLACEMENT_UNPLACED):
+        return placement_kind
+    if explicit in FAILOVER_MODES:
+        return explicit
+    if placement_kind == PLACEMENT_PINNED:
+        return FAILOVER_PINNED
+    return FAILOVER_HA if cluster_failure_mode == CLUSTER_FAILURE_HA else FAILOVER_PINNED
 
 
 def parse_node_id(node_id):
@@ -185,9 +283,10 @@ def cascade_dependencies(app_nodes, dependencies):
 
 def resolve_placement(vm, cluster_members=None):
     """
-    Return the ``Placement`` of a VirtualMachine.
+    Return the ``Placement`` (where the VM runs now) of a VirtualMachine.
 
-    - ``pinned``: ``vm.device`` is set (runs on that host only)
+    - ``pinned``: ``vm.device`` is set (runs on that host; whether it can
+      move elsewhere is the failover mode, see ``effective_failover_mode``)
     - ``cluster``: ``vm.cluster`` is set, no device, and the cluster has member devices
     - ``cloud``: ``vm.cluster`` is set, no device, and the cluster has no member devices
     - ``unplaced``: neither device nor cluster
@@ -228,7 +327,7 @@ def device_node(device):
     }
 
 
-def _vm_node(vm, placement):
+def _vm_node(vm, placement, failover_mode, failover_effective):
     vm_type = getattr(vm, 'virtual_machine_type', None) if _vm_has_type() else None
     return {
         'id': f'vm-{vm.pk}',
@@ -242,8 +341,11 @@ def _vm_node(vm, placement):
         'role': vm.role.name if vm.role else '',
         'role_color': f'#{vm.role.color}' if vm.role and vm.role.color else '#6c757d',
         'cluster': vm.cluster.name if vm.cluster else '',
+        'cluster_id': vm.cluster_id,
         'placement': placement.kind,
         'host_device_id': placement.device_id,
+        'failover_mode': failover_mode,
+        'failover_mode_effective': failover_effective,
         'site': vm.site.name if vm.site else '',
         'ports': [],
     }
@@ -281,17 +383,22 @@ def _hosting_edge(edge_id, edge_type, source, target, color, label):
     }
 
 
-def build_hosting_graph(deployments):
+def build_hosting_graph(deployments, cluster_failure_mode=None):
     """
     Build hosting nodes and edges for an iterable of ApplicationDeployment.
 
     Returns ``{'nodes': [...], 'edges': [...]}`` with ``vm``, ``cluster`` and
     ``device`` nodes (every device referenced: direct deployment hosts,
-    pinned VM hosts and cluster members) and these edges:
+    current VM hosts and cluster members) and these edges:
 
     - ``deployed_on``: app -> vm, app -> device (carries the raw ``role``)
-    - ``runs_on``: vm -> device (pinned) and vm -> cluster (cluster / cloud)
+    - ``runs_on``: vm -> device (current host) or vm -> cluster (no host)
+    - ``failover_to``: vm -> cluster for a VM with a host and effective
+      failover mode ``ha``
     - ``cluster_member``: cluster -> device
+
+    A VM's cluster (and its members) is included when the VM has no host or
+    its effective failover mode is ``ha`` / ``manual``.
 
     Uses a fixed number of queries regardless of the number of objects.
     Application nodes are not included (the caller owns them).
@@ -308,8 +415,16 @@ def build_hosting_graph(deployments):
         vm_related.append('virtual_machine_type')
     vms = {vm.pk: vm for vm in VirtualMachine.objects.filter(pk__in=vm_ids).select_related(*vm_related)}
 
+    if cluster_failure_mode is None:
+        cluster_failure_mode = get_cluster_failure_mode()
+    field_name = get_failover_field_name()
+    explicit_modes = {pk: vm_failover_mode(vm, field_name) for pk, vm in vms.items()}
+
     pinned_device_ids = {vm.device_id for vm in vms.values() if vm.device_id}
-    cluster_ids = {vm.cluster_id for vm in vms.values() if vm.cluster_id and not vm.device_id}
+    cluster_ids = {
+        vm.cluster_id for pk, vm in vms.items()
+        if vm.cluster_id and (not vm.device_id or explicit_modes[pk] in (FAILOVER_HA, FAILOVER_MANUAL))
+    }
 
     devices = {}
     if direct_device_ids or pinned_device_ids or cluster_ids:
@@ -329,11 +444,9 @@ def build_hosting_graph(deployments):
 
     nodes = []
     edges = []
-    names = {}
 
     for pk in sorted(devices):
         nodes.append(device_node(devices[pk]))
-        names[f'device-{pk}'] = nodes[-1]['name']
 
     for cid in sorted(clusters):
         nodes.append(_cluster_node(clusters[cid], len(cluster_members[cid])))
@@ -346,12 +459,18 @@ def build_hosting_graph(deployments):
     for pk in sorted(vms):
         vm = vms[pk]
         placement = resolve_placement(vm, cluster_members)
-        nodes.append(_vm_node(vm, placement))
+        effective = effective_failover_mode(explicit_modes[pk], placement.kind, cluster_failure_mode)
+        nodes.append(_vm_node(vm, placement, explicit_modes[pk], effective))
         if placement.kind == PLACEMENT_PINNED and placement.device_id in devices:
             edges.append(_hosting_edge(
                 f'runs-vm-{pk}-device-{placement.device_id}', 'runs_on', f'vm-{pk}',
                 f'device-{placement.device_id}', '#94a3b8', 'Runs on',
             ))
+            if effective == FAILOVER_HA and placement.cluster_id in clusters:
+                edges.append(_hosting_edge(
+                    f'failover-vm-{pk}-cluster-{placement.cluster_id}', 'failover_to', f'vm-{pk}',
+                    f'cluster-{placement.cluster_id}', '#94a3b8', 'Fails over to',
+                ))
         elif placement.kind in (PLACEMENT_CLUSTER, PLACEMENT_CLOUD) and placement.cluster_id in clusters:
             edges.append(_hosting_edge(
                 f'runs-vm-{pk}-cluster-{placement.cluster_id}', 'runs_on', f'vm-{pk}',
@@ -402,25 +521,76 @@ def _escalate(state, node_id, status):
     return True
 
 
+def _vm_impact(vm_node, host_target, members, state, failed, cluster_failure_mode):
+    """
+    Status of one VM given the device / cluster ``state``.
+
+    Returns ``(status, reason_node_ids, recoverable)``; status None means unaffected.
+    """
+    host = host_target if host_target and host_target.startswith('device-') else None
+    cluster = host_target if host_target and host_target.startswith('cluster-') else None
+    if cluster is None and vm_node.get('cluster_id'):
+        cluster = f'cluster-{vm_node["cluster_id"]}'
+    member_ids = members.get(cluster, []) if cluster else []
+
+    # A cluster failed explicitly takes down the VMs placed on it (cloud included)
+    if host is None and cluster and cluster in failed:
+        return 'down', [cluster], False
+
+    placement = vm_node.get('placement')
+    if placement is None:
+        placement = PLACEMENT_PINNED if host else (
+            (PLACEMENT_CLUSTER if member_ids else PLACEMENT_CLOUD) if cluster else PLACEMENT_UNPLACED
+        )
+    mode = effective_failover_mode(vm_node.get('failover_mode'), placement, cluster_failure_mode)
+    if mode not in FAILOVER_MODES:
+        return None, [], False  # cloud / unplaced: no physical host to fail
+
+    if host:
+        if state.get(host) != 'down':
+            return None, [], False
+        causes = [host]
+        others_up = [m for m in member_ids if m != host and state.get(m) != 'down']
+    else:
+        causes = [m for m in member_ids if state.get(m) == 'down']
+        if not causes:
+            return None, [], False
+        others_up = [m for m in member_ids if state.get(m) != 'down']
+
+    if mode == FAILOVER_HA:
+        return ('degraded' if others_up else 'down'), causes, False
+    if mode == FAILOVER_MANUAL:
+        return 'down', causes, bool(others_up)
+    return 'down', causes, False
+
+
 def compute_impact(failed_node_ids, graph, cluster_failure_mode=CLUSTER_FAILURE_HA):
     """
     Propagate failures through the hosting chain and app dependencies.
 
     ``graph`` is ``{'nodes': [...], 'edges': [...]}`` in the topology format
     (application nodes, ``dependency`` edges and the hosting graph). Returns
-    ``{'down': set, 'degraded': set, 'reasons': {node_id: [names]}}``. Failed
-    nodes are themselves down.
+    ``{'down': set, 'degraded': set, 'recoverable': set, 'reasons':
+    {node_id: [names]}}``. Failed nodes are themselves down.
 
-    Rules:
-    - device down -> VMs pinned to it are down
-    - cluster: in ``ha`` mode degraded when some member devices are down and
-      down when all are; in ``strict`` mode down when any member is down.
-      Cluster-placed VMs take the cluster state. A cluster without member
-      devices (cloud) is not affected by device failures.
-    - unplaced VMs are only affected when they fail themselves
-    - apps follow the primary / replica / standby rules over their hosts
-      (``classify_by_roles``); an app whose hosts are only degraded is degraded
-    - then the app->app cascade (``cascade_dependencies``)
+    VM rules, by effective failover mode (``effective_failover_mode``), where
+    "host" is the VM's device and "members" the devices of its cluster:
+
+    - ``ha``: host down -> degraded while another member is up, down when
+      none is; no host -> degraded when some members are down, down when all are
+    - ``manual``: host down (or, with no host, any member down) -> down,
+      recoverable while another member is up
+    - ``pinned``: host down (or, with no host, any member down) -> down
+    - ``cloud`` / ``unplaced``: not affected by device failures
+    - a VM placed on a failed cluster is down
+
+    Clusters get a display state: ``ha`` mode degraded when some members are
+    down and down when all are; ``strict`` mode down when any member is down.
+
+    Applications follow the primary / replica / standby rules over their hosts
+    (``classify_by_roles``), then the app->app cascade
+    (``cascade_dependencies``). ``recoverable`` holds the VMs that can be
+    restarted elsewhere by hand and the apps that are down only because of them.
     """
     if cluster_failure_mode not in CLUSTER_FAILURE_MODES:
         cluster_failure_mode = CLUSTER_FAILURE_HA
@@ -443,7 +613,7 @@ def compute_impact(failed_node_ids, graph, cluster_failure_mode=CLUSTER_FAILURE_
         state[node_id] = 'down'
 
     members = {}  # cluster id -> [device ids]
-    vm_host = {}  # vm id -> device id or cluster id
+    vm_host = {}  # vm id -> current device id, or cluster id when it has no host
     app_hosts = {}  # app id -> [(host id, role)]
     dependencies = []
     for edge in graph.get('edges', []):
@@ -457,7 +627,7 @@ def compute_impact(failed_node_ids, graph, cluster_failure_mode=CLUSTER_FAILURE_
         elif etype == 'dependency':
             dependencies.append((edge['source'], edge['target'], edge.get('dependency_type')))
 
-    # Clusters
+    # Clusters (display state)
     for cluster_id, member_ids in members.items():
         if cluster_id in failed or not member_ids:
             continue
@@ -472,15 +642,54 @@ def compute_impact(failed_node_ids, graph, cluster_failure_mode=CLUSTER_FAILURE_
             add_reason(cluster_id, name(m))
 
     # VMs
-    for vm_id, host_id in vm_host.items():
+    recoverable_vms = set()
+    vm_nodes = {n['id']: n for n in graph.get('nodes', []) if n.get('node_type') == 'vm'}
+    for vm_id in set(vm_nodes) | set(vm_host):
         if vm_id in failed:
             continue
-        host_state = state.get(host_id)
-        if host_state:
-            _escalate(state, vm_id, host_state)
-            add_reason(vm_id, name(host_id))
+        status, causes, recoverable = _vm_impact(
+            vm_nodes.get(vm_id, {}), vm_host.get(vm_id), members, state, failed, cluster_failure_mode,
+        )
+        if status:
+            _escalate(state, vm_id, status)
+            for cause in causes:
+                add_reason(vm_id, name(cause))
+            if recoverable:
+                recoverable_vms.add(vm_id)
 
-    # Applications: role-aware host classification, then the dependency cascade
+    # Applications
+    apps = _app_impact(graph, failed, state, app_hosts, dependencies, name)
+    for app_id, app_node in apps['nodes'].items():
+        status = app_node.get('host_status')
+        if status in ('down', 'degraded'):
+            _escalate(state, app_id, status)
+        for r in apps['host_reasons'].get(app_id, []) + app_node.get('dep_down_reasons', []):
+            add_reason(app_id, r)
+
+    # Apps that are down only because of recoverable VMs: not down when those VMs are up
+    recoverable = set(recoverable_vms)
+    if recoverable_vms:
+        state_without = {k: v for k, v in state.items() if k not in recoverable_vms}
+        without = _app_impact(graph, failed, state_without, app_hosts, dependencies, name)
+        recoverable |= {
+            app_id for app_id, app_node in apps['nodes'].items()
+            if app_node.get('host_status') == 'down' and without['nodes'][app_id].get('host_status') != 'down'
+        }
+
+    return {
+        'down': {k for k, v in state.items() if v == 'down'},
+        'degraded': {k for k, v in state.items() if v == 'degraded'},
+        'recoverable': recoverable,
+        'reasons': reasons,
+        # Application detail, mirroring AppTopologyDataView's node keys
+        'host_down': apps['host_down'],
+        'host_reasons': apps['host_reasons'],
+        'dep_reasons': {k: n['dep_down_reasons'] for k, n in apps['nodes'].items() if n.get('dep_down_reasons')},
+    }
+
+
+def _app_impact(graph, failed, state, app_hosts, dependencies, name):
+    """Role-aware host classification of every app, then the dependency cascade."""
     app_nodes = {}
     for node in graph.get('nodes', []):
         if node.get('node_type') == 'application':
@@ -497,6 +706,8 @@ def compute_impact(failed_node_ids, graph, cluster_failure_mode=CLUSTER_FAILURE_
             continue
         down_hosts = {h: name(h) for h, _role in host_list if state.get(h) == 'down'}
         status, app_reasons = classify_by_roles(host_list, down_hosts)
+        # A degraded host (e.g. an HA VM restarting on another cluster member)
+        # makes the app degraded, never down: the VM is expected to come back.
         degraded_hosts = [name(h) for h, _role in host_list if state.get(h) == 'degraded']
         if status is None and degraded_hosts:
             status = 'degraded'
@@ -505,29 +716,9 @@ def compute_impact(failed_node_ids, graph, cluster_failure_mode=CLUSTER_FAILURE_
             if status == 'down':
                 host_down_apps.add(app_id)
             host_reasons[app_id] = app_reasons + [r for r in degraded_hosts if r not in app_reasons]
-            for r in host_reasons[app_id]:
-                add_reason(app_id, r)
 
     cascade_dependencies(app_nodes, dependencies)
-    dep_reasons = {}
-    for app_id, app_node in app_nodes.items():
-        status = app_node.get('host_status')
-        if status in ('down', 'degraded'):
-            _escalate(state, app_id, status)
-        if app_node.get('dep_down_reasons'):
-            dep_reasons[app_id] = app_node['dep_down_reasons']
-            for r in dep_reasons[app_id]:
-                add_reason(app_id, r)
-
-    return {
-        'down': {k for k, v in state.items() if v == 'down'},
-        'degraded': {k for k, v in state.items() if v == 'degraded'},
-        'reasons': reasons,
-        # Application detail, mirroring AppTopologyDataView's node keys
-        'host_down': host_down_apps,
-        'host_reasons': host_reasons,
-        'dep_reasons': dep_reasons,
-    }
+    return {'nodes': app_nodes, 'host_down': host_down_apps, 'host_reasons': host_reasons}
 
 
 #
@@ -548,13 +739,14 @@ def apply_hosting_to_app_topology(nodes, edges, deployments):
     graph to ``nodes`` / ``edges`` and annotate health from the real status
     of devices and VMs. Returns the response payload.
     """
-    hosting = build_hosting_graph(deployments)
+    cluster_failure_mode = get_cluster_failure_mode()
+    hosting = build_hosting_graph(deployments, cluster_failure_mode)
     nodes.extend(hosting['nodes'])
     edges.extend(hosting['edges'])
 
     failed = _real_failed_node_ids(hosting)
     if failed:
-        impact = compute_impact(failed, {'nodes': nodes, 'edges': edges}, get_cluster_failure_mode())
+        impact = compute_impact(failed, {'nodes': nodes, 'edges': edges}, cluster_failure_mode)
         for node in nodes:
             node_id = node['id']
             if node_id in impact['down']:
@@ -655,7 +847,8 @@ def impact_for_nodes(failed_node_ids, cluster_failure_mode=None):
         ).values_list('pk', 'source_application_id', 'target_application_id', 'dependency_type')
     ]
     hosting = build_hosting_graph(
-        ApplicationDeployment.objects.filter(application_id__in=app_ids).select_related('application')
+        ApplicationDeployment.objects.filter(application_id__in=app_ids).select_related('application'),
+        cluster_failure_mode,
     )
     graph = {'nodes': nodes + hosting['nodes'], 'edges': edges + hosting['edges']}
 
@@ -665,6 +858,7 @@ def impact_for_nodes(failed_node_ids, cluster_failure_mode=None):
         'failed': _sorted_ids(set(failed)),
         'down': _sorted_ids(impact['down']),
         'degraded': _sorted_ids(impact['degraded']),
+        'recoverable': _sorted_ids(impact['recoverable']),
         'reasons': {k: impact['reasons'][k] for k in _sorted_ids(impact['reasons'])},
         'cluster_failure_mode': cluster_failure_mode,
     }
