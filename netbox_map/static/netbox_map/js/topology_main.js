@@ -143,6 +143,7 @@
         if (state.hideUnconnectedPorts) {
             layout._hide_unconnected_ports = true;
         }
+        if (App.Hosting) App.Hosting.saveLayout(layout);  // [fork: hosting] toolbar toggle
         return layout;
     }
 
@@ -431,6 +432,10 @@
     if (modeNetwork) modeNetwork.addEventListener('click', function() { switchToMode('network'); });
     if (modeApps) modeApps.addEventListener('click', function() { switchToMode('apps'); });
     if (modeMixed) modeMixed.addEventListener('click', function() { switchToMode('mixed'); });
+    if (App.Hosting) App.Hosting.reload = function() {  // [fork: hosting] same scope as the initial load
+        state.nodes = []; state.edges = [];
+        (state.topologyMode === 'mixed' ? loadMixedTopology : loadAppTopology)();
+    };
     var modeHosting = document.getElementById('mode-hosting');  // [fork: hosting]
     if (modeHosting) modeHosting.addEventListener('click', function() { switchToMode('hosting'); });
 

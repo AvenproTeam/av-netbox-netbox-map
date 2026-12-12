@@ -52,6 +52,7 @@
 .hsim-key-recoverable { border-color: #58a6ff; border-style: dashed; }
 .hsim-key-degraded { border-color: #e3b341; }
 .hsim-key-isolated { border-color: #a371f7; border-style: dotted; }
+.hsim-key-offline { border-color: #8b949e; border-style: dashed; }
 
 /* ── Impact simulation ── */
 .hsim-dim { opacity: 0.15 !important; }
@@ -76,6 +77,11 @@
 .hsim-alert-degraded .adp-alert-label { color: #e3b341; }
 .hsim-alert-isolated { background: rgba(163,113,247,0.08); border-color: #a371f7; }
 .hsim-alert-isolated .adp-alert-label { color: #a371f7; }
+.hsim-alert-offline { background: rgba(139,148,158,0.10); border-color: #8b949e; }
+.hsim-alert-offline .adp-alert-label { color: #8b949e; }
+.hsim-border-offline { stroke-dasharray: 4,3; }
+.hside-guests-hidden { font-style: italic; }
+#hosting-guests-toggle { white-space: nowrap; }
 .hside-section {
     padding: 8px 12px 3px;
     font-size: 9px;
