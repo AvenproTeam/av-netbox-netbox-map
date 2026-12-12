@@ -78,6 +78,7 @@
 
         // ── Layout → Assign port sides → Draw → Sync ──
         this._dagreLayout(nodes, edges);
+        if (App.Hosting) App.Hosting.layoutHosting(this, nodes, edges);  // [fork: hosting] column layout
         this._assignPortSides(edges);
         this._paint(nodes, edges);
 
@@ -230,6 +231,7 @@
                 .attr('cx', tx).attr('cy', ty).attr('r', 3)
                 .attr('fill', dotColor).attr('opacity', 0.85);
         });
+        if (App.Hosting) App.Hosting.redrawDots(this);  // [fork: hosting]
     };
 
     /* ══════════════════════════════════════════
@@ -300,21 +302,22 @@
             var sW = sn.node_type === 'application' ? CARD_W : 200;
             var tW = tn.node_type === 'application' ? CARD_W : 200;
             var srcRight = (sn.x + sW / 2) < (tn.x + tW / 2);
+            var gutter = App.Hosting && App.Hosting.inGutter(self, sn, tn, e);  // [fork: hosting] both ends on the right
 
             // Source port: exits TOWARD target
             var sp = e.source_port ? sn._portById[e.source_port] : null;
             if (sp && !sp._assigned) {
                 sp._assigned = true;
-                sp._side = srcRight ? 'R' : 'L';
-                (srcRight ? sn._portsR : sn._portsL).push(sp);
+                sp._side = (srcRight || gutter) ? 'R' : 'L';
+                ((srcRight || gutter) ? sn._portsR : sn._portsL).push(sp);
             }
 
             // Target port: enters FROM source
             var tp = e.target_port ? tn._portById[e.target_port] : null;
             if (tp && !tp._assigned) {
                 tp._assigned = true;
-                tp._side = srcRight ? 'L' : 'R';
-                (srcRight ? tn._portsL : tn._portsR).push(tp);
+                tp._side = (srcRight && !gutter) ? 'L' : 'R';
+                ((srcRight && !gutter) ? tn._portsL : tn._portsR).push(tp);
             }
         });
 
@@ -350,6 +353,7 @@
                 p._y = pad + (i + 0.5) * ((h - 2 * pad) / Math.max(n._portsR.length, 1));
             });
         });
+        if (App.Hosting) App.Hosting.afterPortSides(this, edges);  // [fork: hosting] gutter ports + lanes
     };
 
     /* ══════════════════════════════════════════
@@ -662,6 +666,8 @@
                 .attr('fill', dotColor).attr('opacity', 0.85);
         });
 
+        if (App.Hosting) App.Hosting.redrawDots(this);  // [fork: hosting] dots on the drawn path ends
+
         // Edge tooltips handled by hit paths (wider target area)
     };
 
@@ -835,6 +841,8 @@
 
     /* Route dispatcher — picks ortho or bezier based on state */
     AppRenderer.prototype._edgePath = function(d) {
+        var hp = App.Hosting ? App.Hosting.edgePath(this, d) : null;  // [fork: hosting] gutter / frame routes
+        if (hp !== null) return hp;
         return this.state.cableStyle === 'ortho' ? this._orthoPath(d) : this._bezierPath(d);
     };
 
