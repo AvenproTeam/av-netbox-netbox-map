@@ -14,6 +14,10 @@ Pure helpers (no views) used by the application topology endpoints:
   over the infrastructure: devices cut off from the network core
   (``isolated``) and devices whose every power feed is gone (power down).
   ``infra_impact()`` combines both for the views.
+- ``deployments_on_device()`` / ``deployments_on_cluster()``,
+  ``guest_entries()``, ``deployment_rows()`` and
+  ``hosting_stack_for_application()`` feed the object tabs and the
+  application "Hosting stack" panel (bulk queries, no per-row lookups).
 
 A VM's optional "failover mode" custom field (``ha`` / ``manual`` /
 ``pinned``, created by ``ensure_vm_failover_field``) separates where the VM
@@ -33,6 +37,7 @@ from django.core.exceptions import FieldDoesNotExist
 from django.db.models import Q
 from virtualization.models import Cluster, VirtualMachine
 
+from .choices import DeploymentRoleChoices
 from .models import Application, ApplicationDependency, ApplicationDeployment
 
 __all__ = (
@@ -51,12 +56,21 @@ __all__ = (
     'classify_by_roles',
     'compute_impact',
     'compute_infra_reach',
+    'deployment_rows',
+    'deployments_on_cluster',
+    'deployments_on_device',
     'device_node',
     'effective_failover_mode',
     'ensure_vm_failover_field',
+    'first_hop_devices',
     'get_cluster_failure_mode',
     'get_network_core_roles',
+    'guest_entries',
     'guest_scope',
+    'guests_on_cluster',
+    'guests_on_device',
+    'guests_without_applications',
+    'hosting_stack_for_application',
     'hosting_view_enabled',
     'impact_for_nodes',
     'infra_impact',
@@ -814,6 +828,15 @@ def _path_destinations(path, ct_id):
     ]
 
 
+def _traced_interfaces(**filters):
+    """Cabled interfaces whose traced CablePath is complete and fully connected (infra graph, first hops)."""
+    from dcim.models import Interface
+
+    return Interface.objects.filter(
+        cable__isnull=False, _path__is_complete=True, _path__is_active=True, **filters,
+    )
+
+
 def load_infra_graph(core_roles=None):
     """
     Load the device-level infrastructure graph with a fixed number of queries.
@@ -838,9 +861,7 @@ def load_infra_graph(core_roles=None):
     interface_ct = ContentType.objects.get_for_model(Interface)
     outlet_ct = ContentType.objects.get_for_model(PowerOutlet)
 
-    rows = list(Interface.objects.filter(
-        cable__isnull=False, _path__is_complete=True, _path__is_active=True,
-    ).values_list('pk', 'device_id', '_path__path'))
+    rows = list(_traced_interfaces().values_list('pk', 'device_id', '_path__path'))
     interface_device = {pk: device_id for pk, device_id, _path in rows}
     far_ends = [(device_id, _path_destinations(path, interface_ct.pk)) for _pk, device_id, path in rows]
     missing = {pk for _dev, pks in far_ends for pk in pks if pk not in interface_device}
@@ -1227,3 +1248,242 @@ def _sorted_ids(ids):
         parsed = parse_node_id(node_id)
         return (NODE_PREFIXES.index(parsed[0]), parsed[1]) if parsed else (len(NODE_PREFIXES), 0)
     return sorted(ids, key=key)
+
+
+#
+# Object tabs and hosting stack (device / cluster / VM tabs, application page)
+#
+
+FAILOVER_LABELS = {
+    FAILOVER_HA: 'HA',
+    FAILOVER_MANUAL: 'Manual',
+    FAILOVER_PINNED: 'Pinned',
+    PLACEMENT_CLOUD: 'Cloud',
+    PLACEMENT_UNPLACED: 'Unplaced',
+}
+# NetBox badge colour names (``text-bg-<color>``), as in ChoiceFieldColumn
+FAILOVER_COLORS = {
+    FAILOVER_HA: 'green',
+    FAILOVER_MANUAL: 'yellow',
+    FAILOVER_PINNED: 'gray',
+    PLACEMENT_CLOUD: 'cyan',
+    PLACEMENT_UNPLACED: 'red',
+}
+VIA_DIRECT = 'direct'
+VIA_GUEST = 'guest'
+
+
+def _guest_related():
+    related = ['device__site', 'device__cluster', 'device__device_type__manufacturer', 'cluster', 'site']
+    if _vm_has_type():
+        related.append('virtual_machine_type')
+    return related
+
+
+def _guest_vm_q(device=None, cluster=None):
+    if device is not None:
+        return Q(device=device)
+    return Q(cluster=cluster) | Q(device__cluster=cluster)
+
+
+def guests_on_device(device):
+    """VMs / LXCs currently running on ``device`` (``vm.device``)."""
+    return VirtualMachine.objects.filter(_guest_vm_q(device=device))
+
+
+def guests_on_cluster(cluster):
+    """VMs / LXCs of ``cluster``: assigned to it, or running on one of its member devices."""
+    return VirtualMachine.objects.filter(_guest_vm_q(cluster=cluster))
+
+
+def guests_without_applications(guests):
+    """Narrow a VirtualMachine queryset to the VMs no application is deployed on."""
+    vm_ct = ContentType.objects.get_for_model(VirtualMachine)
+    deployed = ApplicationDeployment.objects.filter(host_type=vm_ct).values('host_id')
+    return guests.exclude(pk__in=deployed)
+
+
+def deployments_on_device(device):
+    """
+    Deployments on ``device`` directly or on a VM running on it (``vm.device``):
+    one queryset (the guests are a subquery), so it can be filtered,
+    paginated and counted like any other.
+    """
+    device_ct = ContentType.objects.get_for_model(Device)
+    vm_ct = ContentType.objects.get_for_model(VirtualMachine)
+    guest_ids = VirtualMachine.objects.filter(_guest_vm_q(device=device)).values('pk')
+    return ApplicationDeployment.objects.filter(
+        Q(host_type=device_ct, host_id=device.pk) | Q(host_type=vm_ct, host_id__in=guest_ids)
+    )
+
+
+def deployments_on_cluster(cluster):
+    """Deployments on the guests of ``cluster`` (see ``guests_on_cluster``), as one queryset."""
+    vm_ct = ContentType.objects.get_for_model(VirtualMachine)
+    guest_ids = VirtualMachine.objects.filter(_guest_vm_q(cluster=cluster)).values('pk')
+    return ApplicationDeployment.objects.filter(host_type=vm_ct, host_id__in=guest_ids)
+
+
+def _failover_fields(explicit, effective):
+    return {
+        'failover_mode': explicit,
+        'failover_mode_label': FAILOVER_LABELS.get(explicit, '') if explicit else '',
+        'failover_effective': effective,
+        'failover_label': FAILOVER_LABELS.get(effective, effective or ''),
+        'failover_color': FAILOVER_COLORS.get(effective, 'gray'),
+        'failover_inferred': explicit is None and effective in FAILOVER_MODES,
+    }
+
+
+def guest_entries(guests):
+    """
+    Placement of each VM of the queryset ``guests``: ``{pk: entry}`` in name
+    order, with ``object`` (the VM), ``type`` (VM type name, NetBox 4.7+, or
+    "Virtual machine"), ``placement`` (kind), ``host`` (current host device
+    or None), ``cluster``, ``site`` and the failover fields (explicit,
+    effective, label, badge colour, inferred). Two queries at most.
+    """
+    vms = list(guests.select_related(*_guest_related()).order_by('name', 'pk'))
+    floating = {vm.cluster_id for vm in vms if vm.cluster_id and not vm.device_id}
+    members = {cid: [] for cid in floating}
+    if floating:
+        for cid, pk in Device.objects.filter(cluster_id__in=floating).values_list('cluster_id', 'pk'):
+            members[cid].append(pk)
+    cluster_failure_mode = get_cluster_failure_mode()
+    field_name = get_failover_field_name()
+    entries = {}
+    for vm in vms:
+        placement = resolve_placement(vm, members)
+        explicit = vm_failover_mode(vm, field_name)
+        effective = effective_failover_mode(explicit, placement.kind, cluster_failure_mode)
+        vm_type = getattr(vm, 'virtual_machine_type', None) if _vm_has_type() else None
+        host = vm.device if vm.device_id else None
+        cluster = vm.cluster if vm.cluster_id else (host.cluster if host and host.cluster_id else None)
+        entries[vm.pk] = {
+            'object': vm,
+            'type': str(vm_type) if vm_type else 'Virtual machine',
+            'placement': placement.kind,
+            'host': host,
+            'cluster': cluster,
+            'site': host.site if host else (vm.site if vm.site_id else None),
+            **_failover_fields(explicit, effective),
+        }
+    return entries
+
+
+def first_hop_devices(device_ids):
+    """
+    Devices each of ``device_ids`` is cabled to over a network interface,
+    from NetBox's traced CablePaths like ``load_infra_graph`` (patch panels,
+    front / rear ports and circuits pass through; incomplete or planned
+    paths are ignored).
+
+    Returns ``{device pk: [{'device': Device, 'interfaces': [names]}]}``,
+    neighbours by name; ``interfaces`` are the local interface names, a LAG
+    member shown as its LAG. Four queries at most, whatever the number of
+    devices.
+    """
+    from dcim.models import Interface
+
+    device_ids = set(device_ids)
+    if not device_ids:
+        return {}
+    interface_ct = ContentType.objects.get_for_model(Interface)
+    rows = list(
+        _traced_interfaces(device_id__in=device_ids).values_list('device_id', 'name', 'lag__name', '_path__path')
+    )
+    far_pks = {pk for *_rest, path in rows for pk in _path_destinations(path, interface_ct.pk)}
+    if not far_pks:
+        return {}
+    far_device = dict(Interface.objects.filter(pk__in=far_pks).values_list('pk', 'device_id'))
+    links = {}  # local device -> far device -> local interface names
+    for device_id, name, lag_name, path in rows:
+        for pk in _path_destinations(path, interface_ct.pk):
+            other = far_device.get(pk)
+            if other is None or other == device_id:
+                continue
+            links.setdefault(device_id, {}).setdefault(other, set()).add(lag_name or name)
+    others = {pk for far in links.values() for pk in far}
+    devices = {
+        d.pk: d for d in Device.objects.filter(pk__in=others).select_related('device_type__manufacturer', 'role')
+    }
+    return {
+        device_id: sorted(
+            ({'device': devices[pk], 'interfaces': sorted(names)} for pk, names in far.items() if pk in devices),
+            key=lambda hop: ((hop['device'].name or '').lower(), hop['device'].pk),
+        )
+        for device_id, far in links.items()
+    }
+
+
+def deployment_rows(deployments, uplinks=False):
+    """
+    Resolve each ApplicationDeployment through the hosting chain, with a
+    fixed number of queries. Returns ``{deployment pk: row}``, in the order
+    of ``deployments``; each row has:
+
+    - ``deployment``, ``via`` (``direct`` on a device / ``guest`` on a VM)
+    - ``guest``: the VM, or the device for a direct deployment (None when the
+      host object is gone), ``guest_type``, ``placement``
+    - failover fields of the VM (``failover_effective`` None for a device)
+    - ``host`` (current host device, None when floating / cloud / unplaced),
+      ``cluster``, ``site``
+    - ``uplinks``: ``first_hop_devices`` of the host (only with ``uplinks``)
+    """
+    deployments = list(deployments)
+    device_ct = ContentType.objects.get_for_model(Device)
+    vm_ct = ContentType.objects.get_for_model(VirtualMachine)
+    vm_ids = {d.host_id for d in deployments if d.host_type_id == vm_ct.pk}
+    device_ids = {d.host_id for d in deployments if d.host_type_id == device_ct.pk}
+    guests = guest_entries(VirtualMachine.objects.filter(pk__in=vm_ids)) if vm_ids else {}
+    devices = {
+        d.pk: d for d in Device.objects.filter(pk__in=device_ids).select_related(
+            'site', 'cluster', 'device_type__manufacturer', 'role',
+        )
+    } if device_ids else {}
+
+    rows = {}
+    for dep in deployments:
+        row = {'deployment': dep, 'role_color': DeploymentRoleChoices.colors.get(dep.role, 'gray'),
+               'via': None, 'guest': None, 'guest_type': '', 'placement': None,
+               'host': None, 'cluster': None, 'site': None, 'uplinks': [], **_failover_fields(None, None)}
+        if dep.host_type_id == vm_ct.pk:
+            row['via'] = VIA_GUEST
+            entry = guests.get(dep.host_id)
+            if entry:
+                row.update({k: v for k, v in entry.items() if k not in ('object', 'type')})
+                row['guest'] = entry['object']
+                row['guest_type'] = entry['type']
+        elif dep.host_type_id == device_ct.pk:
+            row['via'] = VIA_DIRECT
+            device = devices.get(dep.host_id)
+            if device:
+                row.update({
+                    'guest': device, 'guest_type': 'Device', 'host': device,
+                    'cluster': device.cluster if device.cluster_id else None,
+                    'site': device.site,
+                })
+        rows[dep.pk] = row
+
+    if uplinks:
+        hops = first_hop_devices({row['host'].pk for row in rows.values() if row['host']})
+        for row in rows.values():
+            if row['host']:
+                row['uplinks'] = hops.get(row['host'].pk, [])
+    return rows
+
+
+def hosting_stack_for_application(application):
+    """
+    Hosting stack of an application, one row per deployment (see
+    ``deployment_rows``, with first-hop network devices): role -> guest or
+    device -> failover mode -> current host -> cluster -> first hops -> site.
+    Primaries first, then by host name.
+    """
+    deployments = ApplicationDeployment.objects.filter(application=application).select_related('host_type')
+    rows = list(deployment_rows(deployments, uplinks=True).values())
+
+    def key(row):
+        guest_name = getattr(row['guest'], 'name', '') or ''
+        return (row['deployment'].role in FAILOVER_ROLES, guest_name.lower(), row['deployment'].pk)
+    return sorted(rows, key=key)

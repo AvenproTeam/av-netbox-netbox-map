@@ -1,0 +1,26 @@
+{% load i18n %}
+{# [fork: hosting] where a VM / LXC runs and what happens when its host fails #}
+<div class="card mb-3">
+  <h2 class="card-header">{% trans "Placement" %}</h2>
+  <table class="table table-hover attr-table">
+    <tr>
+      <th scope="row">{% trans "Current Host" %}</th>
+      <td>{% if entry.host %}<a href="{{ entry.host.get_absolute_url }}">{{ entry.host }}</a>{% elif entry.placement == 'cluster' %}<span class="text-muted">{% trans "Floating in cluster" %}</span>{% elif entry.placement == 'cloud' %}<span class="text-muted">{% trans "Cloud (no known hosts)" %}</span>{% else %}<span class="text-muted">{% trans "Unplaced" %}</span>{% endif %}</td>
+    </tr>
+    <tr>
+      <th scope="row">{% trans "Cluster" %}</th>
+      <td>{% if entry.cluster %}<a href="{{ entry.cluster.get_absolute_url }}">{{ entry.cluster }}</a>{% else %}&mdash;{% endif %}</td>
+    </tr>
+    <tr>
+      <th scope="row">{% trans "Failover Mode" %}</th>
+      <td>{% if entry.failover_mode %}{{ entry.failover_mode_label }}{% else %}<span class="text-muted">{% trans "Not set" %}</span>{% endif %}</td>
+    </tr>
+    <tr>
+      <th scope="row">{% trans "Effective Failover" %}</th>
+      <td>
+        <span class="badge text-bg-{{ entry.failover_color }}">{{ entry.failover_label }}</span>
+        {% if entry.failover_inferred %}<span class="text-muted small ms-1">{% trans "inferred" %}</span>{% endif %}
+      </td>
+    </tr>
+  </table>
+</div>

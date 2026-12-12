@@ -1,7 +1,9 @@
 import django_tables2 as tables
+from django.utils.html import format_html
 from django.utils.safestring import mark_safe
 from django.utils.translation import gettext_lazy as _
-from netbox.tables import NetBoxTable, columns
+from netbox.tables import BaseTable, NetBoxTable, columns
+from virtualization.models import VirtualMachine
 
 from .models import (
     Application,
@@ -503,3 +505,111 @@ class ApplicationDependencyTable(NetBoxTable):
             'pk', 'source_application', 'target_application',
             'dependency_type', 'protocol', 'port', 'status',
         )
+
+
+#
+# [fork: hosting] Object tabs: deployments resolved through the hosting chain
+#
+
+def _link(obj):
+    if obj is None:
+        return mark_safe('&mdash;')
+    return format_html('<a href="{}">{}</a>', obj.get_absolute_url(), obj)
+
+
+def _failover_badge(row):
+    if not row or not row.get('failover_effective'):
+        return mark_safe('&mdash;')
+    title = _('Inferred (failover mode not set)') if row.get('failover_inferred') else ''
+    return format_html(
+        '<span class="badge text-bg-{}"{}>{}</span>{}',
+        row['failover_color'],
+        format_html(' title="{}"', title) if title else '',
+        row['failover_label'],
+        mark_safe(' <i class="mdi mdi-help-circle-outline text-muted"></i>') if title else '',
+    )
+
+
+class HostingRowsMixin:
+    """
+    Cells read from ``hosting_rows`` (``hosting.deployment_rows`` /
+    ``hosting.guest_entries``, keyed by record pk), set by the view, so no
+    column does a per-row query.
+    """
+    hosting_rows = None
+
+    def hosting_row(self, record):
+        return (self.hosting_rows or {}).get(record.pk) or {}
+
+
+class HostingDeploymentTable(HostingRowsMixin, ApplicationDeploymentTable):
+    host = tables.Column(verbose_name=_('Guest / Host'), accessor='pk', orderable=False)
+    guest_type = tables.Column(verbose_name=_('Type'), accessor='pk', orderable=False)
+    via = tables.Column(verbose_name=_('Via'), accessor='pk', orderable=False)
+    failover = tables.Column(verbose_name=_('Failover'), accessor='pk', orderable=False)
+    current_host = tables.Column(verbose_name=_('Current Host'), accessor='pk', orderable=False)
+    cluster = tables.Column(verbose_name=_('Cluster'), accessor='pk', orderable=False)
+
+    class Meta(ApplicationDeploymentTable.Meta):
+        fields = (
+            'pk', 'id', 'application', 'via', 'host', 'guest_type', 'failover', 'current_host', 'cluster',
+            'host_type', 'role', 'port', 'protocol', 'ip_address', 'service', 'description', 'tags', 'actions',
+        )
+        default_columns = ('pk', 'application', 'via', 'host', 'guest_type', 'failover', 'role', 'port')
+
+    def render_host(self, record):
+        return _link(self.hosting_row(record).get('guest'))
+
+    def render_guest_type(self, record):
+        return self.hosting_row(record).get('guest_type') or mark_safe('&mdash;')
+
+    def render_via(self, record):
+        via = self.hosting_row(record).get('via')
+        if via == 'guest':
+            return _('Guest')
+        if via == 'direct':
+            return _('Direct')
+        return mark_safe('&mdash;')
+
+    def render_failover(self, record):
+        return _failover_badge(self.hosting_row(record))
+
+    def render_current_host(self, record):
+        return _link(self.hosting_row(record).get('host'))
+
+    def render_cluster(self, record):
+        return _link(self.hosting_row(record).get('cluster'))
+
+
+class ClusterHostingDeploymentTable(HostingDeploymentTable):
+    class Meta(HostingDeploymentTable.Meta):
+        default_columns = ('pk', 'application', 'host', 'guest_type', 'current_host', 'failover', 'role', 'port')
+
+
+class HostingGuestTable(HostingRowsMixin, BaseTable):
+    """Guests (VMs / LXCs) without an application, rendered read-only below a tab's table."""
+    name = tables.Column(linkify=True, verbose_name=_('Name'))
+    guest_type = tables.Column(verbose_name=_('Type'), accessor='pk')
+    status = columns.ChoiceFieldColumn(verbose_name=_('Status'))
+    failover = tables.Column(verbose_name=_('Failover'), accessor='pk')
+    current_host = tables.Column(verbose_name=_('Current Host'), accessor='pk')
+    cluster = tables.Column(verbose_name=_('Cluster'), accessor='pk')
+
+    class Meta(BaseTable.Meta):
+        model = VirtualMachine
+        fields = ('name', 'guest_type', 'status', 'failover', 'current_host', 'cluster')
+        default_columns = fields
+        orderable = False
+        empty_text = _('None')
+
+    def render_guest_type(self, record):
+        return self.hosting_row(record).get('type') or mark_safe('&mdash;')
+
+    def render_failover(self, record):
+        return _failover_badge(self.hosting_row(record))
+
+    def render_current_host(self, record):
+        return _link(self.hosting_row(record).get('host'))
+
+    def render_cluster(self, record):
+        return _link(self.hosting_row(record).get('cluster'))
