@@ -117,4 +117,5 @@
       </div>
     </div>
   </div>
+  {% if hosting_stack is not None %}{% include 'netbox_map/inc/hosting_stack_panel.html' %}{% endif %}{# [fork: hosting] #}
 {% endblock %}

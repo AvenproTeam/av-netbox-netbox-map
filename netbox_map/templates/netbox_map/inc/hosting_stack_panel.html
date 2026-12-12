@@ -1,0 +1,72 @@
+{% load i18n %}
+{# [fork: hosting] one row per deployment: role -> guest / device -> failover -> current host -> cluster -> network -> site #}
+<div class="row mb-3">
+  <div class="col col-12">
+    <div class="card">
+      <h2 class="card-header">
+        {% trans "Hosting Stack" %}
+        <span class="badge text-bg-secondary ms-1">{{ hosting_stack|length }}</span>
+      </h2>
+      {% if hosting_stack %}
+      <div class="table-responsive">
+        <table class="table table-hover mb-0">
+          <thead>
+            <tr>
+              <th>{% trans "Role" %}</th>
+              <th>{% trans "Guest / Device" %}</th>
+              <th>{% trans "Failover" %}</th>
+              <th>{% trans "Current Host" %}</th>
+              <th>{% trans "Cluster" %}</th>
+              <th>{% trans "Network (first hop)" %}</th>
+              <th>{% trans "Site" %}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in hosting_stack %}
+            <tr>
+              <td class="text-nowrap">
+                <span class="badge text-bg-{{ row.role_color }}">{{ row.deployment.get_role_display }}</span>
+                {% if row.deployment.port %}<span class="text-muted small">:{{ row.deployment.port }}</span>{% endif %}
+              </td>
+              <td>
+                {% if row.guest %}
+                  <a href="{{ row.guest.get_absolute_url }}">{{ row.guest }}</a>
+                  <div class="text-muted small">{{ row.guest_type }}</div>
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td class="text-nowrap">
+                {% if row.failover_effective %}
+                  <span class="badge text-bg-{{ row.failover_color }}"{% if row.failover_inferred %} title="{% trans 'Inferred (failover mode not set)' %}"{% endif %}>{{ row.failover_label }}</span>
+                  {% if row.failover_inferred %}<span class="text-muted small">{% trans "inferred" %}</span>{% endif %}
+                {% elif row.via == 'direct' %}<span class="text-muted small">{% trans "direct on device" %}</span>
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>
+                {% if row.host %}
+                  <a href="{{ row.host.get_absolute_url }}">{{ row.host }}</a>
+                {% elif row.placement == 'cluster' %}<span class="text-muted">{% trans "Floating" %}</span>
+                {% elif row.placement == 'cloud' %}<span class="text-muted">{% trans "Cloud" %}</span>
+                {% elif row.placement == 'unplaced' %}<span class="text-muted">{% trans "Unplaced" %}</span>
+                {% else %}&mdash;{% endif %}
+              </td>
+              <td>{% if row.cluster %}<a href="{{ row.cluster.get_absolute_url }}">{{ row.cluster }}</a>{% else %}&mdash;{% endif %}</td>
+              <td>
+                {% for hop in row.uplinks %}
+                  <div class="text-nowrap">
+                    <a href="{{ hop.device.get_absolute_url }}">{{ hop.device }}</a>
+                    <span class="text-muted small">{{ hop.interfaces|join:", " }}</span>
+                  </div>
+                {% empty %}&mdash;{% endfor %}
+              </td>
+              <td>{% if row.site %}<a href="{{ row.site.get_absolute_url }}">{{ row.site }}</a>{% else %}&mdash;{% endif %}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <div class="card-body text-muted text-center small">{% trans "Not deployed to any hosts." %}</div>
+      {% endif %}
+    </div>
+  </div>
+</div>

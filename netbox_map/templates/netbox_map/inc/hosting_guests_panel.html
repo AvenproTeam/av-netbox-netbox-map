@@ -1,0 +1,11 @@
+{% load i18n %}{% load render_table from django_tables2 %}
+{# [fork: hosting] guests (VMs / LXCs) of this object that no application is deployed on #}
+<div class="card mt-3">
+  <h2 class="card-header">
+    {% trans "Guests Without Applications" %}
+    <span class="badge text-bg-secondary ms-1">{{ table.rows|length }}</span>
+  </h2>
+  <div class="table-responsive">
+    {% render_table table 'inc/table.html' %}
+  </div>
+</div>

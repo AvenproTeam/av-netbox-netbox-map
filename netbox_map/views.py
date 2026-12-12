@@ -6,7 +6,7 @@ from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
 from django.contrib.contenttypes.models import ContentType
 from django.db.models import Count, Prefetch
-from django.http import JsonResponse
+from django.http import Http404, JsonResponse
 from django.shortcuts import redirect, render
 from django.utils.decorators import method_decorator
 from django.utils.translation import gettext_lazy as _
@@ -14,9 +14,11 @@ from django.views import View
 from django.views.decorators.csrf import ensure_csrf_cookie
 from netbox.views import generic
 from utilities.views import ViewTab, register_model_view
+from virtualization.models import Cluster  # [fork: hosting]
 
 from . import filtersets, forms, hosting, tables
 from .choices import get_all_type_configs
+from .hosting_views import HostingTabMixin, HostingViewTab  # [fork: hosting]
 from .models import (
     Application,
     ApplicationDependency,
@@ -1742,7 +1744,10 @@ class ApplicationView(generic.ObjectView):
         deployments = ApplicationDeployment.objects.filter(
             application=instance
         ).select_related('host_type')[:20]
-        return {'deployments': deployments}
+        context = {'deployments': deployments}
+        if hosting.hosting_view_enabled():  # [fork: hosting] "Hosting stack" panel
+            context['hosting_stack'] = hosting.hosting_stack_for_application(instance)
+        return context
 
 
 @register_model_view(Application, 'edit')
@@ -3108,6 +3113,8 @@ class DeviceMapLocationsView(generic.ObjectView):
 #
 
 def _count_device_apps(device):
+    if hosting.hosting_view_enabled():  # [fork: hosting] also deployments on its guests
+        return hosting.deployments_on_device(device).count()
     device_ct = ContentType.objects.get_for_model(Device)
     return ApplicationDeployment.objects.filter(
         host_type=device_ct, host_id=device.pk,
@@ -3115,19 +3122,30 @@ def _count_device_apps(device):
 
 
 @register_model_view(Device, 'applications', path='applications')
-class DeviceApplicationsTabView(generic.ObjectChildrenView):
+class DeviceApplicationsTabView(HostingTabMixin, generic.ObjectChildrenView):  # [fork: hosting] mixin
     queryset = Device.objects.all()
     child_model = ApplicationDeployment
     table = tables.ApplicationDeploymentTable
     template_name = 'netbox_map/device_applications_tab.html'
-    tab = ViewTab(
+    tab = HostingViewTab(  # [fork: hosting] shown for guests without apps too
         label=_('Applications'),
         badge=lambda obj: _count_device_apps(obj),
         permission='netbox_map.view_applicationdeployment',
         hide_if_empty=True,
+        hosting_visible=lambda obj: hosting.guests_on_device(obj).exists(),
     )
+    # [fork: hosting] deployments through guests, guests without apps
+    hosting_table = tables.HostingDeploymentTable
+
+    def hosting_children(self, parent):
+        return hosting.deployments_on_device(parent)
+
+    def hosting_guests(self, parent):
+        return hosting.guests_on_device(parent)
 
     def get_children(self, request, parent):
+        if hosting.hosting_view_enabled():  # [fork: hosting] also deployments on its guests
+            return self.hosting_get_children(request, parent)
         device_ct = ContentType.objects.get_for_model(Device)
         return ApplicationDeployment.objects.filter(
             host_type=device_ct, host_id=parent.pk,
@@ -3138,7 +3156,7 @@ class DeviceApplicationsTabView(generic.ObjectChildrenView):
         device_ct = ContentType.objects.get_for_model(Device)
         add_url = reverse('plugins:netbox_map:applicationdeployment_add')
         add_url += f'?host_type={device_ct.pk}&device={instance.pk}'
-        return {'add_deployment_url': add_url}
+        return {'add_deployment_url': add_url, **self.hosting_extra_context(request, instance)}  # [fork: hosting]
 
 
 def _count_vm_apps(vm):
@@ -3153,7 +3171,7 @@ try:
     from virtualization.models import VirtualMachine
 
     @register_model_view(VirtualMachine, 'applications', path='applications')
-    class VMApplicationsTabView(generic.ObjectChildrenView):
+    class VMApplicationsTabView(HostingTabMixin, generic.ObjectChildrenView):  # [fork: hosting] mixin
         queryset = VirtualMachine.objects.all()
         child_model = ApplicationDeployment
         table = tables.ApplicationDeploymentTable
@@ -3164,6 +3182,7 @@ try:
             permission='netbox_map.view_applicationdeployment',
             hide_if_empty=True,
         )
+        hosting_show_placement = True  # [fork: hosting] placement panel above the table
 
         def get_children(self, request, parent):
             vm_ct = ContentType.objects.get_for_model(VirtualMachine)
@@ -3176,6 +3195,44 @@ try:
             vm_ct = ContentType.objects.get_for_model(VirtualMachine)
             add_url = reverse('plugins:netbox_map:applicationdeployment_add')
             add_url += f'?host_type={vm_ct.pk}&virtual_machine={instance.pk}'
-            return {'add_deployment_url': add_url}
+            return {'add_deployment_url': add_url, **self.hosting_extra_context(request, instance)}  # [fork: hosting]
 except ImportError:
     pass
+
+
+#
+# [fork: hosting] Cluster Applications tab: deployments on the cluster's guests
+#
+
+@register_model_view(Cluster, 'applications', path='applications')
+class ClusterApplicationsTabView(HostingTabMixin, generic.ObjectChildrenView):
+    queryset = Cluster.objects.all()
+    child_model = ApplicationDeployment
+    table = tables.ClusterHostingDeploymentTable
+    hosting_table = tables.ClusterHostingDeploymentTable
+    template_name = 'netbox_map/device_applications_tab.html'
+    tab = HostingViewTab(
+        label=_('Applications'),
+        badge=lambda obj: hosting.deployments_on_cluster(obj).count(),
+        permission='netbox_map.view_applicationdeployment',
+        hide_if_empty=True,
+        hosting_only=True,
+        hosting_visible=lambda obj: hosting.guests_on_cluster(obj).exists(),
+    )
+
+    def get(self, request, *args, **kwargs):
+        if not hosting.hosting_view_enabled():
+            raise Http404
+        return super().get(request, *args, **kwargs)
+
+    def get_children(self, request, parent):
+        return self.hosting_get_children(request, parent)
+
+    def get_extra_context(self, request, instance):
+        return self.hosting_extra_context(request, instance)
+
+    def hosting_children(self, parent):
+        return hosting.deployments_on_cluster(parent)
+
+    def hosting_guests(self, parent):
+        return hosting.guests_on_cluster(parent)

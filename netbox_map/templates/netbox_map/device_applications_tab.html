@@ -8,3 +8,10 @@
     </a>
   {% endif %}
 {% endblock %}
+
+{# [fork: hosting] placement of the VM above, guests without applications below (hosting_view only) #}
+{% block content %}
+  {% if hosting_placement %}{% include 'netbox_map/inc/hosting_vm_placement.html' with entry=hosting_placement %}{% endif %}
+  {{ block.super }}
+  {% if hosting_guests_table %}{% include 'netbox_map/inc/hosting_guests_panel.html' with table=hosting_guests_table %}{% endif %}
+{% endblock %}
