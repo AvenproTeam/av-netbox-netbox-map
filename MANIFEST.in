@@ -1,2 +1,3 @@
 recursive-include netbox_map/templates *
 recursive-include netbox_map/static *
+include netbox_map/tests/query_counts.json

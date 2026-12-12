@@ -31,7 +31,8 @@ jobs:
         # entries here when the support window changes.
         netbox_ref:
           - v4.5.10  # 4.5.x line — minimum supported
-          - v4.6.1   # 4.6.x line — current
+          - v4.6.1   # 4.6.x line
+          - v4.7.7   # 4.7.x line — current
     services:
       postgres:
         image: postgres:16

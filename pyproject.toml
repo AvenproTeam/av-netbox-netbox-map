@@ -43,6 +43,7 @@ netbox_map = [
     "templates/**/*",
     "static/**/*",
     "migrations/*",
+    "tests/query_counts.json",
 ]
 
 [tool.coverage.run]
