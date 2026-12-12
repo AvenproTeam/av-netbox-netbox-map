@@ -1,5 +1,6 @@
 {% extends 'base/layout.html' %}
 {% load static %}
+{% load map_static %}
 {% load i18n %}
 
 {% block title %}{% trans "Network Topology" %}{% endblock %}
@@ -9,8 +10,8 @@
 {% endblock %}
 
 {% block head %}
-  <link rel="stylesheet" href="{% static 'netbox_map/css/floorplan.css' %}">
-  <link rel="stylesheet" href="{% static 'netbox_map/css/topology.css' %}">
+  <link rel="stylesheet" href="{% map_static 'netbox_map/css/floorplan.css' %}">
+  <link rel="stylesheet" href="{% map_static 'netbox_map/css/topology.css' %}">
 {% endblock %}
 
 {% block content %}
@@ -319,14 +320,14 @@
 {% endblock %}
 
 {% block javascript %}
-  <script src="{% static 'netbox_map/js/d3.v7.min.js' %}"></script>
-  <script src="{% static 'netbox_map/js/dagre.min.js' %}"></script>
-  <script src="{% static 'netbox_map/js/topology_core.js' %}"></script>
-  <script src="{% static 'netbox_map/js/topology_renderer.js' %}"></script>
-  <script src="{% static 'netbox_map/js/topology_app_renderer.js' %}"></script>
-  <script src="{% static 'netbox_map/js/topology_sidebar.js' %}"></script>
-  <script src="{% static 'netbox_map/js/topology_detail.js' %}"></script>
-  <script src="{% static 'netbox_map/js/topology_main.js' %}"></script>
-  <script src="{% static 'netbox_map/js/jspdf.umd.min.js' %}"></script>
-  <script src="{% static 'netbox_map/js/topology_pdf.js' %}"></script>
+  <script src="{% map_static 'netbox_map/js/d3.v7.min.js' %}"></script>
+  <script src="{% map_static 'netbox_map/js/dagre.min.js' %}"></script>
+  <script src="{% map_static 'netbox_map/js/topology_core.js' %}"></script>
+  <script src="{% map_static 'netbox_map/js/topology_renderer.js' %}"></script>
+  <script src="{% map_static 'netbox_map/js/topology_app_renderer.js' %}"></script>
+  <script src="{% map_static 'netbox_map/js/topology_sidebar.js' %}"></script>
+  <script src="{% map_static 'netbox_map/js/topology_detail.js' %}"></script>
+  <script src="{% map_static 'netbox_map/js/topology_main.js' %}"></script>
+  <script src="{% map_static 'netbox_map/js/jspdf.umd.min.js' %}"></script>
+  <script src="{% map_static 'netbox_map/js/topology_pdf.js' %}"></script>
 {% endblock %}
