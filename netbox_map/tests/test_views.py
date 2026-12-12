@@ -177,3 +177,16 @@ class TopologyViewSmokeTest(TestCase):
         url = reverse('plugins:netbox_map:topology')
         response = self.client.get(url, {'site_id': self.site.pk})
         self.assertIn(response.status_code, [200, 302])
+
+
+class MapStaticTagTest(TestCase):
+    """{% map_static %} adds a cache-busting version to the plugin's own assets."""
+
+    def test_versioned_url_for_plugin_asset(self):
+        from netbox_map.templatetags.map_static import map_static
+        url = map_static('netbox_map/js/topology_main.js')
+        self.assertRegex(url, r'netbox_map/js/topology_main\.js\?v=\d+$')
+
+    def test_unknown_file_falls_back_to_plain_static(self):
+        from netbox_map.templatetags.map_static import map_static
+        self.assertNotIn('?v=', map_static('netbox_map/js/does-not-exist.js'))
