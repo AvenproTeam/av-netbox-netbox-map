@@ -56,6 +56,7 @@ __all__ = (
     'ensure_vm_failover_field',
     'get_cluster_failure_mode',
     'get_network_core_roles',
+    'guest_scope',
     'hosting_view_enabled',
     'impact_for_nodes',
     'infra_impact',
@@ -409,7 +410,7 @@ def _hosting_edge(edge_id, edge_type, source, target, color, label):
     }
 
 
-def build_hosting_graph(deployments, cluster_failure_mode=None):
+def build_hosting_graph(deployments, cluster_failure_mode=None, guests=None, guests_on_hosts=False):
     """
     Build hosting nodes and edges for an iterable of ApplicationDeployment.
 
@@ -426,7 +427,19 @@ def build_hosting_graph(deployments, cluster_failure_mode=None):
     A VM's cluster (and its members) is included when the VM has no host or
     its effective failover mode is ``ha`` / ``manual``.
 
-    Uses a fixed number of queries regardless of the number of objects.
+    Guests (VMs / LXCs) with no deployment are added when asked:
+
+    - ``guests``: a ``Q`` on VirtualMachine selecting extra VMs to include
+    - ``guests_on_hosts``: also include every VM whose device or cluster is
+      already in the graph built from the deployments (its direct hosts,
+      VM hosts, clusters and their member devices)
+
+    Extra VMs get the same node fields and hosting edges as the others and
+    bring in their own hosts / clusters. Without either option the output is
+    exactly the deployment-only graph.
+
+    Uses a fixed number of queries regardless of the number of objects
+    (one more with ``guests_on_hosts``).
     Application nodes are not included (the caller owns them).
     """
     deployments = list(deployments)
@@ -439,18 +452,38 @@ def build_hosting_graph(deployments, cluster_failure_mode=None):
     vm_related = ['cluster', 'role', 'site', 'device__device_type__manufacturer']
     if _vm_has_type():
         vm_related.append('virtual_machine_type')
-    vms = {vm.pk: vm for vm in VirtualMachine.objects.filter(pk__in=vm_ids).select_related(*vm_related)}
+    vm_q = Q(pk__in=vm_ids)
+    if guests is not None and not guests_on_hosts:
+        vm_q |= guests  # one query for deployed VMs and extra guests
+    vms = {vm.pk: vm for vm in VirtualMachine.objects.filter(vm_q).select_related(*vm_related)}
 
     if cluster_failure_mode is None:
         cluster_failure_mode = get_cluster_failure_mode()
     field_name = get_failover_field_name()
-    explicit_modes = {pk: vm_failover_mode(vm, field_name) for pk, vm in vms.items()}
 
-    pinned_device_ids = {vm.device_id for vm in vms.values() if vm.device_id}
-    cluster_ids = {
-        vm.cluster_id for pk, vm in vms.items()
-        if vm.cluster_id and (not vm.device_id or explicit_modes[pk] in (FAILOVER_HA, FAILOVER_MANUAL))
-    }
+    def hosts_of(vm_map, modes):
+        pinned = {vm.device_id for vm in vm_map.values() if vm.device_id}
+        clusters = {
+            vm.cluster_id for pk, vm in vm_map.items()
+            if vm.cluster_id and (not vm.device_id or modes[pk] in (FAILOVER_HA, FAILOVER_MANUAL))
+        }
+        return pinned, clusters
+
+    explicit_modes = {pk: vm_failover_mode(vm, field_name) for pk, vm in vms.items()}
+    pinned_device_ids, cluster_ids = hosts_of(vms, explicit_modes)
+
+    if guests_on_hosts:
+        # Guests on the hosts / clusters the deployments already brought in
+        extra_q = Q(device_id__in=direct_device_ids | pinned_device_ids)
+        extra_q |= Q(cluster_id__in=cluster_ids) | Q(device__cluster_id__in=cluster_ids)
+        if guests is not None:
+            extra_q |= guests
+        vms.update(
+            (vm.pk, vm)
+            for vm in VirtualMachine.objects.filter(extra_q).exclude(pk__in=list(vms)).select_related(*vm_related)
+        )
+        explicit_modes = {pk: vm_failover_mode(vm, field_name) for pk, vm in vms.items()}
+        pinned_device_ids, cluster_ids = hosts_of(vms, explicit_modes)
 
     devices = {}
     if direct_device_ids or pinned_device_ids or cluster_ids:
@@ -976,14 +1009,37 @@ def _real_failed_node_ids(graph):
     }
 
 
-def apply_hosting_to_app_topology(nodes, edges, deployments):
+def guest_scope(site_ids=(), tenant_id=None, device_ids=(), filtered=True):
+    """
+    ``build_hosting_graph`` options for ``all_guests=1``: returns ``(guests,
+    guests_on_hosts)``. Unfiltered requests get every VM that has a cluster
+    or a device. Filtered ones get the guests on hosts / clusters already in
+    the graph, plus those on the requested devices or matching the site /
+    tenant filter.
+    """
+    if not filtered:
+        return Q(device__isnull=False) | Q(cluster__isnull=False), False
+    guests = Q(pk__in=[])
+    if site_ids:
+        guests |= Q(site_id__in=site_ids) | Q(device__site_id__in=site_ids)
+    if tenant_id:
+        guests |= Q(tenant_id=tenant_id)
+    if device_ids:
+        guests |= Q(device_id__in=device_ids)
+    return guests, True
+
+
+def apply_hosting_to_app_topology(nodes, edges, deployments, guests=None, guests_on_hosts=False):
     """
     ``AppTopologyDataView`` with ``include_hosting=1``: append the hosting
     graph to ``nodes`` / ``edges`` and annotate health from the real status
-    of devices and VMs. Returns the response payload.
+    of devices and VMs. Returns the response payload. ``guests`` /
+    ``guests_on_hosts`` (see ``guest_scope``) add VMs without deployments.
     """
     cluster_failure_mode = get_cluster_failure_mode()
-    hosting = build_hosting_graph(deployments, cluster_failure_mode)
+    hosting = build_hosting_graph(
+        deployments, cluster_failure_mode, guests=guests, guests_on_hosts=guests_on_hosts,
+    )
     nodes.extend(hosting['nodes'])
     edges.extend(hosting['edges'])
 
@@ -1066,8 +1122,14 @@ def impact_for_nodes(failed_node_ids, cluster_failure_mode=None):
     Impact of failing the given node ids (``app-``, ``vm-``, ``device-``,
     ``cluster-``), computed over the hosting graph of every application
     reachable from them (apps hosted on them, plus their transitive
-    dependents). Failed devices first cascade over the infrastructure
-    (``infra_impact``): hosts they isolate or unpower count as down hosts.
+    dependents) and of every VM placed on an affected device or cluster,
+    whether or not an application is deployed on it. Failed devices first
+    cascade over the infrastructure (``infra_impact``): hosts they isolate
+    or unpower count as down hosts.
+
+    VMs of the graph whose own NetBox status is already down (offline,
+    failed, ...) are treated as failed, never recoverable, and reported in
+    ``already_down`` rather than ``down``.
     Returns lists suitable for JSON.
     """
     if cluster_failure_mode is None:
@@ -1126,14 +1188,27 @@ def impact_for_nodes(failed_node_ids, cluster_failure_mode=None):
     hosting = build_hosting_graph(
         ApplicationDeployment.objects.filter(application_id__in=app_ids).select_related('application'),
         cluster_failure_mode,
+        guests=Q(pk__in=vm_ids),  # every VM on an affected host, apps or not
     )
     graph = {'nodes': nodes + hosting['nodes'], 'edges': edges + hosting['edges']}
 
     failed = [f'{prefix}-{pk}' for prefix, pk in parsed]
-    impact = compute_impact(failed, graph, cluster_failure_mode, infra=infra)
+    # VMs already down in NetBox: down for real, not because of this failure
+    already_down = {
+        n['id']: n['status'] for n in hosting['nodes']
+        if n['node_type'] == 'vm' and n.get('status_value') in DOWN_STATUSES
+    }
+    for node_id in failed:
+        already_down.pop(node_id, None)
+    impact = compute_impact(set(failed) | set(already_down), graph, cluster_failure_mode, infra=infra)
+    for node_id in already_down:
+        impact['down'].discard(node_id)
+        impact['recoverable'].discard(node_id)
+    reasons = dict(impact['reasons'])
+    reasons.update((node_id, [f'status: {status}']) for node_id, status in already_down.items())
     names = {n['id']: n['name'] for n in graph['nodes']}
     names.update((infra or {}).get('names', {}))
-    listed = set(failed) | impact['down'] | impact['degraded'] | impact['isolated']
+    listed = set(failed) | impact['down'] | impact['degraded'] | impact['isolated'] | set(already_down)
     return {
         'names': {k: names[k] for k in _sorted_ids(listed) if k in names},
         'failed': _sorted_ids(set(failed)),
@@ -1141,7 +1216,8 @@ def impact_for_nodes(failed_node_ids, cluster_failure_mode=None):
         'degraded': _sorted_ids(impact['degraded']),
         'recoverable': _sorted_ids(impact['recoverable']),
         'isolated': _sorted_ids(impact['isolated']),
-        'reasons': {k: impact['reasons'][k] for k in _sorted_ids(impact['reasons'])},
+        'already_down': _sorted_ids(already_down),
+        'reasons': {k: reasons[k] for k in _sorted_ids(reasons)},
         'cluster_failure_mode': cluster_failure_mode,
     }
 

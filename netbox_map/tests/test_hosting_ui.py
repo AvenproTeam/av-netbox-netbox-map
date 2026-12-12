@@ -23,7 +23,7 @@ class TopologyPageFlagTest(TestCase):
         self.assertFalse(response.context['hosting_view'])
         html = response.content.decode()
         for marker in ('topology_hosting.js', 'topology_hosting.css', 'mode-hosting', 'legend-hosting',
-                       'data-hosting-view', 'data-impact-url'):
+                       'data-hosting-view', 'data-impact-url', 'hosting-guests-toggle', 'hosting-stats'):
             self.assertNotIn(marker, html)
 
     def test_flag_on_renders_hosting_ui(self):
@@ -32,7 +32,8 @@ class TopologyPageFlagTest(TestCase):
         self.assertTrue(response.context['hosting_view'])
         html = response.content.decode()
         for marker in ('topology_hosting.js', 'topology_hosting.css', 'id="mode-hosting"', 'id="legend-hosting"',
-                       'data-hosting-view="1"', reverse('plugins:netbox_map:topology_impact')):
+                       'data-hosting-view="1"', reverse('plugins:netbox_map:topology_impact'),
+                       'id="hosting-guests-toggle"', 'id="hosting-stats"'):
             self.assertIn(marker, html)
         self.assertIn('data-topology-mode="hosting"', html)
 

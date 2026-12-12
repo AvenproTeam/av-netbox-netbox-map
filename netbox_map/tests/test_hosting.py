@@ -191,6 +191,14 @@ class BuildHostingGraphTest(HostingTestData, TestCase):
         deployments = list(ApplicationDeployment.objects.select_related('application'))
         with self.assertNumQueries(3):
             hosting.build_hosting_graph(deployments)
+        # all_guests: app-less guests do not add queries per object
+        for i in range(5):
+            VirtualMachine.objects.create(name=f'vm-guest-{i}', device=self.pve[i % 3], cluster=self.cluster)
+        with self.assertNumQueries(3):  # deployed VMs and guests in one query
+            hosting.build_hosting_graph(deployments, guests=hosting.guest_scope(filtered=False)[0])
+        guests, on_hosts = hosting.guest_scope(site_ids=[self.solo.site_id])
+        with self.assertNumQueries(4):  # + guests on the hosts already in the graph
+            hosting.build_hosting_graph(deployments, guests=guests, guests_on_hosts=on_hosts)
 
     def test_empty(self):
         self.assertEqual(hosting.build_hosting_graph([]), {'nodes': [], 'edges': []})

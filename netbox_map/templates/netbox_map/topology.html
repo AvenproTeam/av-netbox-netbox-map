@@ -62,6 +62,7 @@
         <span class="topo-stat-sep">&middot;</span>
         <span id="stat-edges">0</span> {% trans "cables" %}
       </span>
+      {% if hosting_view %}<span class="topo-stat d-none" id="hosting-stats"></span>{% endif %}{# [fork: hosting] Hosting mode counter #}
     </div>
 
     <div class="topo-toolbar-group topo-toolbar-actions">
@@ -111,6 +112,8 @@
         <button id="mode-mixed" class="topo-btn" type="button" title="{% trans 'Mixed View (Beta)' %}"><i class="mdi mdi-layers-outline"></i> <span class="badge bg-warning text-dark" style="font-size:.55rem;vertical-align:top;margin-left:-2px">Beta</span></button>
         {% if hosting_view %}<button id="mode-hosting" class="topo-btn" type="button" title="{% trans 'Hosting: applications, VMs, clusters and hosts (Beta)' %}"><i class="mdi mdi-server-network"></i> <span class="badge bg-warning text-dark" style="font-size:.55rem;vertical-align:top;margin-left:-2px">Beta</span></button>{% endif %}
       </div>
+      {# [fork: hosting] show / hide VMs and LXCs with no application (Hosting and Mixed modes) #}
+      {% if hosting_view %}<button id="hosting-guests-toggle" class="topo-btn active d-none" type="button" aria-pressed="true" title="{% trans 'Guests without apps: also show VMs / LXCs that have no application deployed' %}"><i class="mdi mdi-monitor-multiple"></i> {% trans "Guests without apps" %}</button>{% endif %}
 
       <span class="topo-toolbar-divider"></span>
 
@@ -336,6 +339,7 @@
     <span class="topo-legend-item"><span class="hlegend-box hsim-key-recoverable"></span>{% trans "Recoverable (restart by hand)" %}</span>
     <span class="topo-legend-item"><span class="hlegend-box hsim-key-degraded"></span>{% trans "Degraded" %}</span>
     <span class="topo-legend-item"><span class="hlegend-box hsim-key-isolated"></span>{% trans "Isolated (no network)" %}</span>
+    <span class="topo-legend-item"><span class="hlegend-box hsim-key-offline"></span>{% trans "Already down in NetBox" %}</span>
   </div>
 </div>
 {% endif %}

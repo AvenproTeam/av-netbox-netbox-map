@@ -1979,6 +1979,8 @@ class AppTopologyDataView(LoginRequiredMixin, View):
         highlight_device_param = request.GET.get('highlight_device')
         tags = request.GET.getlist('tag')
         include_hosting = request.GET.get('include_hosting') in ('1', 'true')
+        # [fork: hosting] also VMs / LXCs with no application deployed on them
+        all_guests = include_hosting and request.GET.get('all_guests') in ('1', 'true')
 
         apps = Application.objects.select_related('group', 'tenant', 'site', 'primary_ip').annotate(
             deploy_count=Count('deployments', distinct=True),
@@ -2101,7 +2103,7 @@ class AppTopologyDataView(LoginRequiredMixin, View):
             app_map[app.pk] = node
             nodes.append(node)
 
-        if not app_map:
+        if not app_map and not all_guests:  # [fork: hosting] guests may exist without apps
             return JsonResponse({'nodes': [], 'edges': [], 'stats': {'node_count': 0, 'edge_count': 0}})
 
         # Mark apps deployed on the highlighted device
@@ -2222,8 +2224,21 @@ class AppTopologyDataView(LoginRequiredMixin, View):
 
         if include_hosting:
             # VM / cluster nodes, hosting edges and host health (hosting.py)
+            guests, guests_on_hosts = None, False
+            if all_guests:
+                site_pieces = [p for x in request.GET.getlist('site_id') for p in x.split(',')]
+                guests, guests_on_hosts = hosting.guest_scope(
+                    site_ids=[int(p) for p in site_pieces if p.strip().isdigit()],
+                    tenant_id=tenant_id if tenant_id and tenant_id.isdigit() else None,
+                    device_ids=[int(x) for x in (device_ids_param or '').split(',') if x.strip().isdigit()],
+                    filtered=any([
+                        environments, criticalities, statuses, tenant_id, site_id, group_id, tags,
+                        app_ids_param, focus_app_param, device_ids_param,
+                    ]),
+                )
             return JsonResponse(hosting.apply_hosting_to_app_topology(
                 nodes, edges, deployments.select_related('application'),
+                guests=guests, guests_on_hosts=guests_on_hosts,
             ))
 
         device_ct = ContentType.objects.get_for_model(Device)
@@ -2412,6 +2427,7 @@ class TopologyImpactView(LoginRequiredMixin, View):
     """AJAX endpoint: what goes down / degraded when the given nodes fail.
 
     ``?node=device-4`` (repeatable; also ``vm-``, ``cluster-``, ``app-``).
+    Every VM on an affected host is considered, with or without applications.
     """
 
     def get(self, request):

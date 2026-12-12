@@ -34,7 +34,14 @@
     };
     var SIM_LABELS = {
         failed: 'FAILED', down: 'DOWN', recoverable: 'RECOVERABLE', degraded: 'DEGRADED', isolated: 'ISOLATED',
+        offline: 'ALREADY DOWN',
     };
+    var SIM_COLORS = {
+        failed: '#f85149', down: '#e74c3c', recoverable: '#58a6ff', degraded: '#e3b341', isolated: '#a371f7',
+        offline: '#8b949e',
+    };
+    // Saved-view key of the "Guests without apps" toggle (stored only when off)
+    var HIDE_GUESTS_KEY = '_hosting_hide_app_less_guests';
     var CARD_SELECTOR = '#topology-svg .topo-stencil-node, #topology-svg .acard, '
         + '#topology-svg .dcard, #topology-svg .hcard';
 
@@ -46,6 +53,8 @@
         appRenderer: null,
         api: null,
         result: null,
+        showGuests: true,   // "Guests without apps" toolbar toggle
+        reload: null,       // set by topology_main.js: reloads the current app / mixed view
     };
 
     function idOf(v) { return typeof v === 'object' && v !== null ? v.id : v; }
@@ -61,7 +70,68 @@
         H.renderer = renderer;
         H.appRenderer = appRenderer;
         H.api = new App.API(state);
+        H.showGuests = !(state.savedLayout && state.savedLayout[HIDE_GUESTS_KEY]);
+        syncGuestsButton();
+        events.on('data:loaded', updateStats);
     };
+
+    /* ── "Guests without apps" toggle ── */
+
+    function syncGuestsButton() {
+        var btn = document.getElementById('hosting-guests-toggle');
+        if (!btn) return;
+        btn.classList.toggle('active', H.showGuests);
+        btn.setAttribute('aria-pressed', H.showGuests ? 'true' : 'false');
+    }
+
+    function onGuestsToggle() {
+        H.showGuests = !H.showGuests;
+        syncGuestsButton();
+        if (H.result) H.clear();
+        if (H.state) {
+            H.state.selectedNode = null;
+            H.events.emit('node:deselect');
+        }
+        if (H.reload) H.reload();
+    }
+
+    // The toolbar precedes #topology-container, so the button exists already
+    var guestsToggle = document.getElementById('hosting-guests-toggle');
+    if (guestsToggle) guestsToggle.addEventListener('click', onGuestsToggle);
+
+    // Saved views remember the toggle like "Hide unconnected ports" (#61)
+    H.saveLayout = function(layout) {
+        if (H.showGuests) delete layout[HIDE_GUESTS_KEY];
+        else layout[HIDE_GUESTS_KEY] = true;
+    };
+
+    /* ── Toolbar counter (Hosting mode) ── */
+
+    function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
+
+    function appsOn(vmId) {
+        return (H.state.edges || []).filter(function(e) {
+            return e.edge_type === 'deployed_on' && idOf(e.target) === vmId;
+        }).length;
+    }
+
+    function updateStats() {
+        var el = document.getElementById('hosting-stats');
+        if (!el || !H.state || H.state.topologyMode !== 'hosting') return;
+        var count = { device: 0, cluster: 0, vm: 0, application: 0 };
+        var appLess = 0;
+        (H.state.nodes || []).forEach(function(n) {
+            if (count[n.node_type] === undefined) return;
+            count[n.node_type]++;
+            if (n.node_type === 'vm' && !appsOn(n.id)) appLess++;
+        });
+        var parts = [plural(count.device, 'host', 'hosts')];
+        if (count.cluster) parts.push(plural(count.cluster, 'cluster', 'clusters'));
+        parts.push(plural(count.vm, 'guest', 'guests') + (appLess ? ' (' + appLess + ' without apps)' : ''));
+        parts.push(plural(count.application, 'app', 'apps'));
+        el.textContent = parts.join(' · ');
+        el.title = 'Host devices · clusters · VMs / LXCs · applications shown';
+    }
 
     /* ── Data loading ── */
 
@@ -69,6 +139,8 @@
     H.appDataParams = function(state, params) {
         if (state.topologyMode === 'hosting' || state.topologyMode === 'mixed') {
             params.set('include_hosting', '1');
+            // VMs / LXCs with no application too, unless the toolbar toggle is off
+            if (H.showGuests) params.set('all_guests', '1');
         }
     };
 
@@ -107,6 +179,16 @@
         var hostingBtn = document.getElementById('mode-hosting');
         var legendHosting = document.getElementById('legend-hosting');
         if (legendHosting) legendHosting.classList.toggle('d-none', mode !== 'hosting' && mode !== 'mixed');
+        var guestsBtn = document.getElementById('hosting-guests-toggle');
+        if (guestsBtn) guestsBtn.classList.toggle('d-none', mode !== 'hosting' && mode !== 'mixed');
+        // Hosting mode: "N hosts · N guests · N apps" instead of "N devices · N cables"
+        var stats = document.getElementById('topology-stats');
+        var hostingStats = document.getElementById('hosting-stats');
+        if (stats && hostingStats) {
+            stats.classList.toggle('d-none', mode === 'hosting');
+            hostingStats.classList.toggle('d-none', mode !== 'hosting');
+            if (mode === 'hosting') hostingStats.textContent = '';
+        }
         if (!hostingBtn) return;
         hostingBtn.classList.toggle('active', mode === 'hosting');
         if (mode !== 'hosting') return;
@@ -402,10 +484,39 @@
         return '<div class="adp-host-row">' + inner + '</div>';
     }
 
+    // Every guest (VM / LXC) placed on a host device or a cluster, apps or not
+    function guestsOf(node) {
+        var parsed = /^(device|cluster)-(\d+)$/.exec(node.id || '');
+        if (!parsed) return [];
+        var pk = +parsed[2];
+        var key = parsed[1] === 'device' ? 'host_device_id' : 'cluster_id';
+        return (H.state.nodes || []).filter(function(n) {
+            return n.node_type === 'vm' && n[key] === pk;
+        }).sort(function(a, b) { return (a.name || '').localeCompare(b.name || ''); });
+    }
+
+    function guestRows(node, title) {
+        var guests = guestsOf(node);
+        var html = '<div class="adp-section-hdr">' + esc(title) + ' <span>' + guests.length + '</span></div>';
+        guests.forEach(function(vm) {
+            var mode = vm.failover_mode_effective || 'unplaced';
+            var extra = [vmTypeLabel(vm), FAILOVER_LABELS[mode] || mode];
+            if (node.node_type === 'cluster') extra.push(vm.host_device || 'floating');
+            if (!appsOn(vm.id)) extra.push('no apps');
+            html += nodeRow(vm.id, extra.join(' · '));
+        });
+        if (!guests.length) html += '<div class="adp-empty">No guests in this view</div>';
+        if (!H.showGuests) {
+            html += '<div class="adp-empty hside-guests-hidden">Guests without apps are hidden (toolbar toggle)</div>';
+        }
+        return html;
+    }
+
     function simStatus(id) {
         var r = H.result;
         if (!r) return null;
         if (r.failed.indexOf(id) !== -1) return 'failed';
+        if ((r.already_down || []).indexOf(id) !== -1) return 'offline';
         if (r.recoverable.indexOf(id) !== -1) return 'recoverable';
         if (r.down.indexOf(id) !== -1) return 'down';
         if ((r.isolated || []).indexOf(id) !== -1) return 'isolated';
@@ -422,6 +533,9 @@
         if (st === 'failed') html += '<div class="adp-alert-detail">Simulated failure</div>';
         if (st === 'recoverable') {
             html += '<div class="adp-alert-detail">Down, but can be restarted by hand on another host</div>';
+        }
+        if (st === 'offline') {
+            html += '<div class="adp-alert-detail">Already down in NetBox, not counted as an effect of this failure</div>';
         }
         if (reasons.length) {
             html += '<div class="adp-alert-detail">Because of: <strong>' + esc(reasons.join(', ')) + '</strong></div>';
@@ -515,11 +629,7 @@
                 html += '<div class="adp-section-hdr">Member hosts <span>' + hosts.length + '</span></div>';
                 hosts.forEach(function(e) { html += nodeRow(idOf(e.target)); });
             }
-            var vms = linkedEdges('runs_on', 'target', node.id).concat(linkedEdges('failover_to', 'target', node.id));
-            html += '<div class="adp-section-hdr">Virtual machines <span>' + vms.length + '</span></div>';
-            vms.forEach(function(e) {
-                html += nodeRow(idOf(e.source), e.edge_type === 'failover_to' ? 'fails over here' : 'runs here');
-            });
+            html += guestRows(node, 'Guests (VMs / LXCs)');
         }
         detail.contentEl.innerHTML = html;
         wireDetail(detail);
@@ -554,21 +664,15 @@
             actions.insertAdjacentHTML('beforeend', '<button class="topo-btn hside-sim-btn" style="font-size:11px;" data-hosting-simulate="'
                 + esc(node.id) + '"><i class="mdi mdi-alert-circle"></i> ' + (H.result ? 'Clear simulation' : 'Simulate failure') + '</button>');
         }
-        var vms = linkedEdges('runs_on', 'target', node.id);
+        var guests = guestsOf(node);
         var clusters = linkedEdges('cluster_member', 'target', node.id);
-        if ((vms.length || clusters.length) && actions) {
+        if ((guests.length || clusters.length) && actions) {
             var html = '';
             if (clusters.length) {
                 html += '<div class="adp-section-hdr">Cluster</div>';
                 clusters.forEach(function(e) { html += nodeRow(idOf(e.source)); });
             }
-            if (vms.length) {
-                html += '<div class="adp-section-hdr">Virtual machines on this host <span>' + vms.length + '</span></div>';
-                vms.forEach(function(e) {
-                    var vm = nodeById(idOf(e.source));
-                    html += nodeRow(idOf(e.source), vm ? FAILOVER_LABELS[vm.failover_mode_effective] : '');
-                });
-            }
+            html += guestRows(node, 'Guests on this host');
             actions.insertAdjacentHTML('afterend', '<div class="hside-host-vms">' + html + '</div>');
         }
         wireDetail(detail);
@@ -621,7 +725,7 @@
     }
 
     function paint() {
-        var colors = { failed: '#f85149', down: '#e74c3c', recoverable: '#58a6ff', degraded: '#e3b341', isolated: '#a371f7' };
+        var colors = SIM_COLORS;
         d3.selectAll(CARD_SELECTOR).each(function(d) {
             if (!d || d.id === undefined) return;
             var el = d3.select(this);
@@ -661,14 +765,16 @@
         var panel = d3.select('body').append('div').attr('class', 'sim-impact-summary hsim-summary');
         panel.append('div').attr('class', 'sim-title').text('Failure: ' + r.failed.map(nameOf).join(', '));
         var lines = [
-            ['Apps', countBy(downNotRec, 'app'), countBy(r.recoverable, 'app'), countBy(r.degraded, 'app')],
-            ['VMs', countBy(downNotRec, 'vm'), countBy(r.recoverable, 'vm'), countBy(r.degraded, 'vm')],
+            ['Apps', countBy(downNotRec, 'app'), countBy(r.recoverable, 'app'), countBy(r.degraded, 'app'), 0],
+            ['VMs', countBy(downNotRec, 'vm'), countBy(r.recoverable, 'vm'), countBy(r.degraded, 'vm'),
+                countBy(r.already_down, 'vm')],
         ];
         lines.forEach(function(l) {
             var parts = [];
             if (l[1]) parts.push(l[1] + ' down');
             if (l[2]) parts.push(l[2] + ' recoverable');
             if (l[3]) parts.push(l[3] + ' degraded');
+            if (l[4]) parts.push(l[4] + ' already down');
             panel.append('div').attr('class', 'sim-body').text(l[0] + ': ' + (parts.join(' · ') || 'none affected'));
         });
         var infra = [];
