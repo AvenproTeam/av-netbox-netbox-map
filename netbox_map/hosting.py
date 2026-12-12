@@ -10,6 +10,10 @@ Pure helpers (no views) used by the application topology endpoints:
   same node/edge dict format as the topology data views.
 - ``compute_impact(failed_node_ids, graph)`` propagates a failure through
   the hosting chain and the app->app dependency graph.
+- ``load_infra_graph()`` / ``compute_infra_reach()`` extend a device failure
+  over the infrastructure: devices cut off from the network core
+  (``isolated``) and devices whose every power feed is gone (power down).
+  ``infra_impact()`` combines both for the views.
 
 A VM's optional "failover mode" custom field (``ha`` / ``manual`` /
 ``pinned``, created by ``ensure_vm_failover_field``) separates where the VM
@@ -45,11 +49,15 @@ __all__ = (
     'cascade_dependencies',
     'classify_by_roles',
     'compute_impact',
+    'compute_infra_reach',
     'device_node',
     'effective_failover_mode',
     'ensure_vm_failover_field',
     'get_cluster_failure_mode',
+    'get_network_core_roles',
     'impact_for_nodes',
+    'infra_impact',
+    'load_infra_graph',
     'parse_node_id',
     'resolve_placement',
     'vm_failover_mode',
@@ -83,6 +91,8 @@ FAILOVER_CHOICES = [
 NODE_PREFIXES = ('app', 'vm', 'device', 'cluster')
 
 Placement = namedtuple('Placement', ('kind', 'device_id', 'cluster_id'))
+# Device-level infrastructure: network neighbours, power feeds and core devices
+InfraGraph = namedtuple('InfraGraph', ('neighbours', 'power_feeds', 'core'))
 
 
 def _vm_has_type():
@@ -103,6 +113,14 @@ def _plugin_setting(name, default):
 def get_cluster_failure_mode():
     mode = _plugin_setting('cluster_failure_mode', CLUSTER_FAILURE_HA)
     return mode if mode in CLUSTER_FAILURE_MODES else CLUSTER_FAILURE_HA
+
+
+def get_network_core_roles():
+    """Device role slugs that define the network core (empty: largest component wins)."""
+    roles = _plugin_setting('network_core_roles', []) or []
+    if isinstance(roles, str):
+        roles = [roles]
+    return [str(r) for r in roles]
 
 
 def get_failover_field_name():
@@ -564,14 +582,20 @@ def _vm_impact(vm_node, host_target, members, state, failed, cluster_failure_mod
     return 'down', causes, False
 
 
-def compute_impact(failed_node_ids, graph, cluster_failure_mode=CLUSTER_FAILURE_HA):
+def compute_impact(failed_node_ids, graph, cluster_failure_mode=CLUSTER_FAILURE_HA, infra=None):
     """
     Propagate failures through the hosting chain and app dependencies.
 
     ``graph`` is ``{'nodes': [...], 'edges': [...]}`` in the topology format
     (application nodes, ``dependency`` edges and the hosting graph). Returns
-    ``{'down': set, 'degraded': set, 'recoverable': set, 'reasons':
-    {node_id: [names]}}``. Failed nodes are themselves down.
+    ``{'down': set, 'degraded': set, 'recoverable': set, 'isolated': set,
+    'reasons': {node_id: [names]}}``. Failed nodes are themselves down.
+
+    ``infra`` (from ``infra_impact``) is ``{'power_down': {node_id:
+    [reasons]}, 'isolated': {node_id: [reasons]}}``: devices that lost power
+    or network reach because of the failure. Both behave exactly like a down
+    host for everything below; power-down devices are reported in ``down``,
+    isolated ones in ``isolated`` (not in ``down``).
 
     VM rules, by effective failover mode (``effective_failover_mode``), where
     "host" is the VM's device and "members" the devices of its cluster:
@@ -611,6 +635,18 @@ def compute_impact(failed_node_ids, graph, cluster_failure_mode=CLUSTER_FAILURE_
 
     for node_id in failed:
         state[node_id] = 'down'
+
+    infra = infra or {}
+    isolated = set()
+    for kind in ('power_down', 'isolated'):
+        for node_id, infra_reasons in (infra.get(kind) or {}).items():
+            if node_id in failed:
+                continue
+            state[node_id] = 'down'
+            if kind == 'isolated':
+                isolated.add(node_id)
+            for r in infra_reasons:
+                add_reason(node_id, r)
 
     members = {}  # cluster id -> [device ids]
     vm_host = {}  # vm id -> current device id, or cluster id when it has no host
@@ -677,9 +713,10 @@ def compute_impact(failed_node_ids, graph, cluster_failure_mode=CLUSTER_FAILURE_
         }
 
     return {
-        'down': {k for k, v in state.items() if v == 'down'},
+        'down': {k for k, v in state.items() if v == 'down' and k not in isolated},
         'degraded': {k for k, v in state.items() if v == 'degraded'},
         'recoverable': recoverable,
+        'isolated': isolated,
         'reasons': reasons,
         # Application detail, mirroring AppTopologyDataView's node keys
         'host_down': apps['host_down'],
@@ -722,6 +759,201 @@ def _app_impact(graph, failed, state, app_hosts, dependencies, name):
 
 
 #
+# Infrastructure reach (network and power)
+#
+
+def _path_destinations(path, ct_id):
+    """Pks of the objects of content type ``ct_id`` at the far end (last hop) of a CablePath ``path``."""
+    if not path:
+        return []
+    prefix = f'{ct_id}:'
+    return [
+        int(node[len(prefix):]) for node in path[-1]
+        if isinstance(node, str) and node.startswith(prefix) and node[len(prefix):].isdigit()
+    ]
+
+
+def load_infra_graph(core_roles=None):
+    """
+    Load the device-level infrastructure graph with a fixed number of queries.
+
+    - ``neighbours``: device pk -> set of device pks it reaches over a cabled
+      network interface. Built from NetBox's own traced CablePaths (origin
+      interface -> far-end interfaces), so patch panels, front / rear ports
+      and circuits are passed through. Only complete paths whose cables are
+      all connected count; power and console ports are ignored.
+    - ``power_feeds``: device pk -> one entry per cabled power port: a
+      frozenset of the device pks whose power outlets feed it, or None when
+      the source is not a device (power feed) or the trace is incomplete
+      (unknown, treated as alive). Ports whose cables are not all connected
+      (e.g. planned) are skipped.
+    - ``core``: device pks whose role slug is in ``core_roles`` (setting
+      ``network_core_roles``), or None when no core roles are configured.
+    """
+    from dcim.models import Interface, PowerOutlet, PowerPort
+
+    if core_roles is None:
+        core_roles = get_network_core_roles()
+    interface_ct = ContentType.objects.get_for_model(Interface)
+    outlet_ct = ContentType.objects.get_for_model(PowerOutlet)
+
+    rows = list(Interface.objects.filter(
+        cable__isnull=False, _path__is_complete=True, _path__is_active=True,
+    ).values_list('pk', 'device_id', '_path__path'))
+    interface_device = {pk: device_id for pk, device_id, _path in rows}
+    far_ends = [(device_id, _path_destinations(path, interface_ct.pk)) for _pk, device_id, path in rows]
+    missing = {pk for _dev, pks in far_ends for pk in pks if pk not in interface_device}
+    if missing:
+        interface_device.update(Interface.objects.filter(pk__in=missing).values_list('pk', 'device_id'))
+    neighbours = {}
+    for device_id, pks in far_ends:
+        for pk in pks:
+            other = interface_device.get(pk)
+            if other is None or other == device_id:
+                continue
+            neighbours.setdefault(device_id, set()).add(other)
+            neighbours.setdefault(other, set()).add(device_id)
+
+    port_rows = list(PowerPort.objects.filter(cable__isnull=False).values_list(
+        'device_id', '_path__path', '_path__is_complete', '_path__is_active',
+    ))
+    outlet_pks = set()
+    ports = []
+    for device_id, path, complete, active in port_rows:
+        if path is not None and not active:
+            continue  # planned / decommissioning cable: not a real feed
+        pks = _path_destinations(path, outlet_ct.pk) if complete else []
+        outlet_pks.update(pks)
+        ports.append((device_id, pks))
+    outlet_device = dict(
+        PowerOutlet.objects.filter(pk__in=outlet_pks).values_list('pk', 'device_id')
+    ) if outlet_pks else {}
+    power_feeds = {}
+    for device_id, pks in ports:
+        sources = frozenset(outlet_device[pk] for pk in pks if pk in outlet_device) - {device_id}
+        power_feeds.setdefault(device_id, []).append(sources or None)
+
+    core = None
+    if core_roles:
+        core = set(Device.objects.filter(role__slug__in=core_roles).values_list('pk', flat=True))
+    return InfraGraph(neighbours, power_feeds, core)
+
+
+def _components(nodes, neighbours, removed=frozenset()):
+    """Connected components (list of sets) of ``nodes`` minus ``removed``."""
+    seen = set(removed)
+    components = []
+    for start in nodes:
+        if start in seen:
+            continue
+        seen.add(start)
+        component = {start}
+        queue = deque([start])
+        while queue:
+            for other in neighbours.get(queue.popleft(), ()):
+                if other not in seen:
+                    seen.add(other)
+                    component.add(other)
+                    queue.append(other)
+        components.append(component)
+    return components
+
+
+def compute_infra_reach(failed_device_ids, infra):
+    """
+    Devices brought down by ``failed_device_ids`` through power or network.
+
+    Pure function over an ``InfraGraph``. Returns ``{'power_down': {pk:
+    [source pks]}, 'isolated': {pk: [removed neighbour pks]}}`` (failed
+    devices themselves are never listed).
+
+    Power: a device with at least one cabled power port is down when every
+    port's sources are all down (failed or power down themselves); a port
+    with an unknown source keeps it up. Resolved to a fixed point, so
+    UPS -> PDU -> server chains cascade.
+
+    Network: devices that are failed or power down are removed from the
+    graph. A device that reached the core before and cannot now is
+    isolated. With core devices configured, a device reaches the core when
+    its component holds a live core device. Without, each original
+    component keeps its largest remaining part(s) (ties: all of them) and
+    the smaller parts are isolated. Devices with no cabled network neighbour
+    are never isolated (unknown is not isolated).
+    """
+    failed = set(failed_device_ids)
+    down = set(failed)
+    power_down = {}
+    changed = True
+    while changed:
+        changed = False
+        for device_id, feeds in infra.power_feeds.items():
+            if device_id in down or not feeds:
+                continue
+            if all(sources is not None and sources <= down for sources in feeds):
+                down.add(device_id)
+                power_down[device_id] = sorted(set().union(*feeds))
+                changed = True
+
+    neighbours = infra.neighbours
+    nodes = sorted(neighbours)
+    isolated = {}
+
+    def mark(component):
+        boundary = sorted({o for d in component for o in neighbours.get(d, ()) if o in down})
+        for device_id in component:
+            isolated[device_id] = boundary
+
+    if infra.core is not None:
+        before = set().union(*[c for c in _components(nodes, neighbours) if c & infra.core] or [set()])
+        for component in _components(nodes, neighbours, down):
+            if component & before and not (component & infra.core):
+                mark(component & before)
+    else:
+        for original in _components(nodes, neighbours):
+            if not original & down:
+                continue
+            remaining = _components(sorted(original), neighbours, down)
+            if not remaining:
+                continue
+            largest = max(len(c) for c in remaining)
+            for component in remaining:
+                if len(component) < largest:
+                    mark(component)
+    return {'power_down': power_down, 'isolated': isolated}
+
+
+def infra_impact(failed_device_ids, infra=None):
+    """
+    ``compute_infra_reach`` with node ids and readable reasons, ready for
+    ``compute_impact(..., infra=...)``: ``{'power_down': {'device-<pk>':
+    ['power: <name>', ...]}, 'isolated': {'device-<pk>': ['network:
+    <name>', ...]}}``. Loads the graph unless ``infra`` is given.
+    """
+    failed = set(failed_device_ids)
+    if not failed:
+        return {'power_down': {}, 'isolated': {}}
+    if infra is None:
+        infra = load_infra_graph()
+    reach = compute_infra_reach(failed, infra)
+    referenced = {pk for pks in reach['power_down'].values() for pk in pks}
+    referenced |= {pk for pks in reach['isolated'].values() for pk in pks}
+    names = {}
+    if referenced:
+        names = {
+            d.pk: d.name or str(d)
+            for d in Device.objects.filter(pk__in=referenced).select_related('device_type__manufacturer')
+        }
+
+    def label(kind, pks):
+        return [f'{kind}: {names.get(pk, f"device {pk}")}' for pk in pks]
+
+    return {
+        'power_down': {f'device-{pk}': label('power', pks) for pk, pks in sorted(reach['power_down'].items())},
+        'isolated': {f'device-{pk}': label('network', pks) for pk, pks in sorted(reach['isolated'].items())},
+    }
+
+
+#
 # View hooks
 #
 
@@ -745,12 +977,19 @@ def apply_hosting_to_app_topology(nodes, edges, deployments):
     edges.extend(hosting['edges'])
 
     failed = _real_failed_node_ids(hosting)
-    if failed:
-        impact = compute_impact(failed, {'nodes': nodes, 'edges': edges}, cluster_failure_mode)
+    # Any device that is really down (switch, UPS, ...) can cut hosts off
+    down_device_ids = set(Device.objects.filter(status__in=DOWN_STATUSES).values_list('pk', flat=True))
+    infra = infra_impact(down_device_ids) if down_device_ids else None
+    if infra and not (infra['power_down'] or infra['isolated']):
+        infra = None
+    if failed or infra:
+        impact = compute_impact(failed, {'nodes': nodes, 'edges': edges}, cluster_failure_mode, infra=infra)
         for node in nodes:
             node_id = node['id']
             if node_id in impact['down']:
                 status = 'down'
+            elif node_id in impact['isolated']:
+                status = 'isolated'
             elif node_id in impact['degraded']:
                 status = 'degraded'
             else:
@@ -796,7 +1035,9 @@ def impact_for_nodes(failed_node_ids, cluster_failure_mode=None):
     Impact of failing the given node ids (``app-``, ``vm-``, ``device-``,
     ``cluster-``), computed over the hosting graph of every application
     reachable from them (apps hosted on them, plus their transitive
-    dependents). Returns lists suitable for JSON.
+    dependents). Failed devices first cascade over the infrastructure
+    (``infra_impact``): hosts they isolate or unpower count as down hosts.
+    Returns lists suitable for JSON.
     """
     if cluster_failure_mode is None:
         cluster_failure_mode = get_cluster_failure_mode()
@@ -805,8 +1046,13 @@ def impact_for_nodes(failed_node_ids, cluster_failure_mode=None):
     for prefix, pk in parsed:
         by_type[prefix].add(pk)
 
+    # Devices cut off (network) or unpowered by the failed devices
+    infra = infra_impact(by_type['device']) if by_type['device'] else None
+
     # VMs and devices whose failure can reach an application
-    device_ids = by_type['device']
+    device_ids = set(by_type['device'])
+    if infra:
+        device_ids |= {parse_node_id(n)[1] for kind in ('power_down', 'isolated') for n in infra[kind]}
     cluster_ids = set(by_type['cluster'])
     if device_ids:
         cluster_ids |= set(
@@ -853,12 +1099,13 @@ def impact_for_nodes(failed_node_ids, cluster_failure_mode=None):
     graph = {'nodes': nodes + hosting['nodes'], 'edges': edges + hosting['edges']}
 
     failed = [f'{prefix}-{pk}' for prefix, pk in parsed]
-    impact = compute_impact(failed, graph, cluster_failure_mode)
+    impact = compute_impact(failed, graph, cluster_failure_mode, infra=infra)
     return {
         'failed': _sorted_ids(set(failed)),
         'down': _sorted_ids(impact['down']),
         'degraded': _sorted_ids(impact['degraded']),
         'recoverable': _sorted_ids(impact['recoverable']),
+        'isolated': _sorted_ids(impact['isolated']),
         'reasons': {k: impact['reasons'][k] for k in _sorted_ids(impact['reasons'])},
         'cluster_failure_mode': cluster_failure_mode,
     }

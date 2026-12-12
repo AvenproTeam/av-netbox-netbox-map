@@ -24,6 +24,10 @@ class MapConfig(PluginConfig):
         # `manage_vm_failover_field` is False; read whenever it exists.
         'vm_failover_field': 'failover_mode',
         'manage_vm_failover_field': True,
+        # Device role slugs forming the network core. A failed device isolates
+        # the hosts that can no longer reach a live core device; when empty,
+        # the largest part of the network that is left counts as the core.
+        'network_core_roles': [],
     }
 
     def ready(self):
