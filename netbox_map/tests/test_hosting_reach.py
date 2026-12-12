@@ -376,7 +376,7 @@ class InfraImpactTest(InfraTestData, TestCase):
 
     def test_no_device_failed_loads_nothing(self):
         with self.assertNumQueries(0):
-            self.assertEqual(hosting.infra_impact([]), {'power_down': {}, 'isolated': {}})
+            self.assertEqual(hosting.infra_impact([]), {'power_down': {}, 'isolated': {}, 'names': {}})
 
     def test_impact_view(self):
         user = User.objects.create_user(username='reach-user', password='testpass')

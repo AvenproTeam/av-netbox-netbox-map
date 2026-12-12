@@ -1104,7 +1104,7 @@
                 });
 
             // --- Simulate failure (app and device nodes) ---
-            if (d.node_type === 'application' || d.node_type === 'device') {
+            if (d.node_type === 'application' || d.node_type === 'device' || App.Hosting) {  // [fork: hosting] any device
                 if (!self._simulationActive) {
                     menu.append('div').attr('class', 'ctx-item ctx-danger')
                         .html('<i class="mdi mdi-alert-circle"></i> Simulate failure')
@@ -1840,6 +1840,7 @@
 
     Renderer.prototype.simulateFailure = function(nodeId) {
         var self = this;
+        if (App.Hosting) return App.Hosting.simulate(nodeId);  // [fork: hosting] server-side impact
         if (!this.nodeElements || !this._stencilNodeData) return;
 
         var edges = this.state.edges || [];
@@ -1928,6 +1929,7 @@
     };
 
     Renderer.prototype.clearSimulation = function() {
+        if (App.Hosting) App.Hosting.clearPaint();  // [fork: hosting]
         this._simulationActive = false;
         this._simulationSourceId = null;
         this._simulationImpacted = new Set();

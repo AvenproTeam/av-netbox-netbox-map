@@ -44,6 +44,7 @@ __all__ = (
     'PLACEMENT_PINNED',
     'PLACEMENT_UNPLACED',
     'Placement',
+    'app_ids_on_devices',
     'apply_hosting_to_app_topology',
     'build_hosting_graph',
     'cascade_dependencies',
@@ -55,6 +56,7 @@ __all__ = (
     'ensure_vm_failover_field',
     'get_cluster_failure_mode',
     'get_network_core_roles',
+    'hosting_view_enabled',
     'impact_for_nodes',
     'infra_impact',
     'load_infra_graph',
@@ -108,6 +110,11 @@ def _plugin_setting(name, default):
     from netbox.plugins import get_plugin_config
 
     return get_plugin_config('netbox_map', name, default)
+
+
+def hosting_view_enabled():
+    """UI feature flag (plugin setting ``hosting_view``)."""
+    return bool(_plugin_setting('hosting_view', False))
 
 
 def get_cluster_failure_mode():
@@ -362,6 +369,7 @@ def _vm_node(vm, placement, failover_mode, failover_effective):
         'cluster_id': vm.cluster_id,
         'placement': placement.kind,
         'host_device_id': placement.device_id,
+        'host_device': (vm.device.name or str(vm.device)) if vm.device_id else '',
         'failover_mode': failover_mode,
         'failover_mode_effective': failover_effective,
         'site': vm.site.name if vm.site else '',
@@ -428,7 +436,7 @@ def build_hosting_graph(deployments, cluster_failure_mode=None):
     direct_device_ids = {d.host_id for d in deployments if d.host_type_id == device_ct.pk}
     vm_ids = {d.host_id for d in deployments if d.host_type_id == vm_ct.pk}
 
-    vm_related = ['cluster', 'role', 'site']
+    vm_related = ['cluster', 'role', 'site', 'device__device_type__manufacturer']
     if _vm_has_type():
         vm_related.append('virtual_machine_type')
     vms = {vm.pk: vm for vm in VirtualMachine.objects.filter(pk__in=vm_ids).select_related(*vm_related)}
@@ -927,15 +935,17 @@ def infra_impact(failed_device_ids, infra=None):
     ``compute_infra_reach`` with node ids and readable reasons, ready for
     ``compute_impact(..., infra=...)``: ``{'power_down': {'device-<pk>':
     ['power: <name>', ...]}, 'isolated': {'device-<pk>': ['network:
-    <name>', ...]}}``. Loads the graph unless ``infra`` is given.
+    <name>', ...]}, 'names': {'device-<pk>': name}}`` (names of the failed,
+    affected and blamed devices). Loads the graph unless ``infra`` is given.
     """
     failed = set(failed_device_ids)
     if not failed:
-        return {'power_down': {}, 'isolated': {}}
+        return {'power_down': {}, 'isolated': {}, 'names': {}}
     if infra is None:
         infra = load_infra_graph()
     reach = compute_infra_reach(failed, infra)
-    referenced = {pk for pks in reach['power_down'].values() for pk in pks}
+    referenced = set(failed) | set(reach['power_down']) | set(reach['isolated'])
+    referenced |= {pk for pks in reach['power_down'].values() for pk in pks}
     referenced |= {pk for pks in reach['isolated'].values() for pk in pks}
     names = {}
     if referenced:
@@ -950,6 +960,7 @@ def infra_impact(failed_device_ids, infra=None):
     return {
         'power_down': {f'device-{pk}': label('power', pks) for pk, pks in sorted(reach['power_down'].items())},
         'isolated': {f'device-{pk}': label('network', pks) for pk, pks in sorted(reach['isolated'].items())},
+        'names': {f'device-{pk}': name for pk, name in names.items()},
     }
 
 
@@ -1015,6 +1026,26 @@ def apply_hosting_to_app_topology(nodes, edges, deployments):
             'degraded_count': len([n for n in app_nodes if n.get('host_status') == 'degraded']),
         },
     }
+
+
+def app_ids_on_devices(device_ids):
+    """
+    Application pks deployed on the given devices, directly or through a VM
+    running on one of them (``vm.device``) or floating in a cluster they
+    belong to (VM with a cluster and no device).
+    """
+    device_ids = set(device_ids)
+    if not device_ids:
+        return set()
+    cluster_ids = Device.objects.filter(pk__in=device_ids, cluster__isnull=False).values('cluster_id')
+    vm_ids = VirtualMachine.objects.filter(
+        Q(device_id__in=device_ids) | Q(device__isnull=True, cluster_id__in=cluster_ids)
+    ).values('pk')
+    device_ct = ContentType.objects.get_for_model(Device)
+    vm_ct = ContentType.objects.get_for_model(VirtualMachine)
+    return set(ApplicationDeployment.objects.filter(
+        Q(host_type=device_ct, host_id__in=device_ids) | Q(host_type=vm_ct, host_id__in=vm_ids)
+    ).values_list('application_id', flat=True))
 
 
 def _expand_dependents(app_ids):
@@ -1100,7 +1131,11 @@ def impact_for_nodes(failed_node_ids, cluster_failure_mode=None):
 
     failed = [f'{prefix}-{pk}' for prefix, pk in parsed]
     impact = compute_impact(failed, graph, cluster_failure_mode, infra=infra)
+    names = {n['id']: n['name'] for n in graph['nodes']}
+    names.update((infra or {}).get('names', {}))
+    listed = set(failed) | impact['down'] | impact['degraded'] | impact['isolated']
     return {
+        'names': {k: names[k] for k in _sorted_ids(listed) if k in names},
         'failed': _sorted_ids(set(failed)),
         'down': _sorted_ids(impact['down']),
         'degraded': _sorted_ids(impact['degraded']),

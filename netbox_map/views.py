@@ -97,6 +97,8 @@ class TopologyView(LoginRequiredMixin, View):
             'saved_views': list(saved_views),
             'saved_views_json': json.dumps(list(saved_views)),
             'topology_mode': topology_mode or '',
+            # Hosting chain UI (topology_hosting.js), off unless the plugin setting is on
+            'hosting_view': hosting.hosting_view_enabled(),
         })
 
 
@@ -2024,6 +2026,9 @@ class AppTopologyDataView(LoginRequiredMixin, View):
                     host_type=device_ct, host_id__in=dev_ids
                 ).values_list('application_id', flat=True)
             )
+            if include_hosting:
+                # Also apps running in VMs on these devices (or their clusters)
+                deployed_app_ids |= hosting.app_ids_on_devices(dev_ids)
             if deployed_app_ids:
                 # Expand to include dependency partners (1 level)
                 related_ids = set(deployed_app_ids)

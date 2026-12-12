@@ -19,13 +19,16 @@
     Detail.prototype.loadDetail = function(node) {
         if (!this.contentEl) return;
         var self = this;
+        if (App.Hosting && App.Hosting.renderDetail(this, node)) return;  // [fork: hosting] VM / cluster panel
 
         if (node.node_type === 'application') {
             this._renderAppInfo(node);
+            if (App.Hosting) App.Hosting.decorateDetail(this, node);  // [fork: hosting]
             return;
         }
 
         this._renderDeviceInfo(node);
+        if (App.Hosting) App.Hosting.decorateDetail(this, node);  // [fork: hosting]
 
         if (this.cache[node.device_id]) {
             this._renderInterfaces(this.cache[node.device_id], node);

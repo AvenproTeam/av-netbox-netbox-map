@@ -63,6 +63,7 @@
             var mode = this.state.topologyMode;
             this.searchInput.placeholder = mode === 'mixed' ? 'Search apps & devices...'
                 : mode === 'apps' ? 'Search applications...'
+                : mode === 'hosting' ? 'Search apps, VMs & hosts...'  // [fork: hosting]
                 : 'Search devices...';
         }
         this._buildRoleToggles();
@@ -73,7 +74,8 @@
         var self = this;
         if (!this.roleTogglesEl) return;
 
-        if (this.state.topologyMode === 'apps' || this.state.topologyMode === 'mixed') {
+        if (this.state.topologyMode === 'apps' || this.state.topologyMode === 'mixed'
+                || this.state.topologyMode === 'hosting') {  // [fork: hosting]
             this._buildCriticalityToggles();
             return;
         }
@@ -171,7 +173,8 @@
         if (!this.deviceListEl) return;
         var self = this;
         var query = this.state.searchQuery;
-        var isAppMode = this.state.topologyMode === 'apps' || this.state.topologyMode === 'mixed';
+        var isAppMode = this.state.topologyMode === 'apps' || this.state.topologyMode === 'mixed'
+            || this.state.topologyMode === 'hosting';  // [fork: hosting]
 
         var filtered = this.state.nodes.filter(function(n) {
             if (isAppMode) {
@@ -258,6 +261,7 @@
                     html += '</div>';
                 }
             });
+            if (App.Hosting) html += App.Hosting.sidebarItems(self.state, query);  // [fork: hosting]
         } else {
             filtered.forEach(function(n) {
                 var selected = self.state.selectedNode && self.state.selectedNode.id === n.id ? ' selected' : '';
@@ -364,7 +368,8 @@
     Sidebar.prototype._applyVisibilityFilter = function() {
         var self = this;
         var query = this.state.searchQuery;
-        var isAppMode = this.state.topologyMode === 'apps' || this.state.topologyMode === 'mixed';
+        var isAppMode = this.state.topologyMode === 'apps' || this.state.topologyMode === 'mixed'
+            || this.state.topologyMode === 'hosting';  // [fork: hosting]
 
         // Build set of visible node IDs
         var visibleIds = new Set();

@@ -11,6 +11,7 @@
 {% block head %}
   <link rel="stylesheet" href="{% static 'netbox_map/css/floorplan.css' %}">
   <link rel="stylesheet" href="{% static 'netbox_map/css/topology.css' %}">
+  {% if hosting_view %}<link rel="stylesheet" href="{% static 'netbox_map/css/topology_hosting.css' %}">{% endif %}
 {% endblock %}
 
 {% block content %}
@@ -108,6 +109,7 @@
         <button id="mode-network" class="topo-btn active" type="button" title="{% trans 'Network Topology' %}"><i class="mdi mdi-lan"></i></button>
         <button id="mode-apps" class="topo-btn" type="button" title="{% trans 'Application Map (Beta)' %}"><i class="mdi mdi-application-outline"></i> <span class="badge bg-warning text-dark" style="font-size:.55rem;vertical-align:top;margin-left:-2px">Beta</span></button>
         <button id="mode-mixed" class="topo-btn" type="button" title="{% trans 'Mixed View (Beta)' %}"><i class="mdi mdi-layers-outline"></i> <span class="badge bg-warning text-dark" style="font-size:.55rem;vertical-align:top;margin-left:-2px">Beta</span></button>
+        {% if hosting_view %}<button id="mode-hosting" class="topo-btn" type="button" title="{% trans 'Hosting: applications, VMs, clusters and hosts (Beta)' %}"><i class="mdi mdi-server-network"></i> <span class="badge bg-warning text-dark" style="font-size:.55rem;vertical-align:top;margin-left:-2px">Beta</span></button>{% endif %}
       </div>
 
       <span class="topo-toolbar-divider"></span>
@@ -188,7 +190,9 @@
      data-saved-view-id="{{ saved_view.pk|default:'' }}"
      data-app-data-url="{% url 'plugins:netbox_map:topology_app_data' %}"
      data-app-detail-url="{% url 'plugins:netbox_map:topology_app_detail' app_id=0 %}"
-     data-topology-mode="{{ topology_mode }}">
+     data-topology-mode="{{ topology_mode }}"{% if hosting_view %}
+     data-hosting-view="1"
+     data-impact-url="{% url 'plugins:netbox_map:topology_impact' %}"{% endif %}>
   <div class="topology-graph-area">
     <svg id="topology-svg"></svg>
     <div id="topo-alerts" class="topo-alerts d-none"></div>
@@ -316,6 +320,25 @@
     <span class="topo-legend-item"><span class="legend-dot" style="background:#e67e22;"></span>{% trans "Impacted" %}</span>
   </div>
 </div>
+{% if hosting_view %}
+<div class="topo-footer d-none" id="legend-hosting">
+  <div class="topo-legend">
+    <span class="topo-legend-title">{% trans "Hosting" %}</span>
+    <span class="topo-legend-item"><span class="hlegend-line hlegend-deployed-on"></span>{% trans "Deployed on" %}</span>
+    <span class="topo-legend-item"><span class="hlegend-line hlegend-runs-on"></span>{% trans "Runs on" %}</span>
+    <span class="topo-legend-item"><span class="hlegend-line hlegend-failover-to"></span>{% trans "Fails over to" %}</span>
+    <span class="topo-legend-item"><span class="hlegend-line hlegend-cluster-member"></span>{% trans "Cluster member" %}</span>
+  </div>
+  <div class="topo-legend">
+    <span class="topo-legend-title">{% trans "Impact" %}</span>
+    <span class="topo-legend-item"><span class="hlegend-box hsim-key-failed"></span>{% trans "Failed" %}</span>
+    <span class="topo-legend-item"><span class="hlegend-box hsim-key-down"></span>{% trans "Down" %}</span>
+    <span class="topo-legend-item"><span class="hlegend-box hsim-key-recoverable"></span>{% trans "Recoverable (restart by hand)" %}</span>
+    <span class="topo-legend-item"><span class="hlegend-box hsim-key-degraded"></span>{% trans "Degraded" %}</span>
+    <span class="topo-legend-item"><span class="hlegend-box hsim-key-isolated"></span>{% trans "Isolated (no network)" %}</span>
+  </div>
+</div>
+{% endif %}
 {% endblock %}
 
 {% block javascript %}
@@ -326,6 +349,7 @@
   <script src="{% static 'netbox_map/js/topology_app_renderer.js' %}"></script>
   <script src="{% static 'netbox_map/js/topology_sidebar.js' %}"></script>
   <script src="{% static 'netbox_map/js/topology_detail.js' %}"></script>
+  {% if hosting_view %}<script src="{% static 'netbox_map/js/topology_hosting.js' %}"></script>{% endif %}
   <script src="{% static 'netbox_map/js/topology_main.js' %}"></script>
   <script src="{% static 'netbox_map/js/jspdf.umd.min.js' %}"></script>
   <script src="{% static 'netbox_map/js/topology_pdf.js' %}"></script>

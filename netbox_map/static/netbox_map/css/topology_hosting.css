@@ -1,0 +1,112 @@
+/* NetBox Map — Hosting chain (fork addition, loaded only with hosting_view = True) */
+
+/* ── VM / cluster cards ── */
+.hcard { cursor: pointer; }
+.hcard .hcard-bg { fill: #1c2133; stroke: rgba(255,255,255,0.08); stroke-width: 1; }
+.hcard-cluster .hcard-bg { fill: #1f1d33; stroke: rgba(167,139,250,0.25); }
+.hcard:hover .hcard-bg { stroke: rgba(255,255,255,0.22); }
+.hcard.selected .hcard-bg { stroke: #4a9eff; stroke-width: 1.5; }
+.hcard.dragging { opacity: 0.5; }
+.hcard.acard-dim { opacity: 0.1; }
+.hcard .hcard-accent { opacity: 0.6; }
+.hcard .hcard-icon { font-size: 11px; fill: #8b949e; }
+.hcard .hcard-name { font-size: 12px; font-weight: 600; fill: #c9d1d9; }
+.hcard .hcard-sub { font-size: 9px; fill: #8b949e; }
+.hcard .hcard-health { font-size: 8px; font-weight: 700; letter-spacing: 0.3px; }
+.hcard .hcard-health-down { fill: #f85149; }
+.hcard .hcard-health-degraded { fill: #d29922; }
+.hcard .hcard-health-isolated { fill: #a371f7; }
+
+.hcard-badge rect { fill: rgba(139,148,158,0.15); stroke: none; }
+.hcard-badge text { font-size: 8px; font-weight: 600; letter-spacing: 0.3px; fill: #8b949e; }
+.hcard-badge-type rect { fill: rgba(56,139,253,0.15); }
+.hcard-badge-type text { fill: #58a6ff; }
+.hcard-badge-ha rect { fill: rgba(46,160,67,0.15); }
+.hcard-badge-ha text { fill: #3fb950; }
+.hcard-badge-manual rect { fill: rgba(210,153,34,0.15); }
+.hcard-badge-manual text { fill: #d29922; }
+.hcard-badge-pinned rect { fill: rgba(139,148,158,0.18); }
+.hcard-badge-pinned text { fill: #adbac7; }
+.hcard-badge-cloud rect { fill: rgba(34,211,238,0.14); }
+.hcard-badge-cloud text { fill: #22d3ee; }
+.hcard-badge-unplaced rect { fill: rgba(248,81,73,0.14); }
+.hcard-badge-unplaced text { fill: #f85149; }
+
+/* ── Hosting edges ── */
+.aedge-host { stroke-width: 1.3; stroke-opacity: 0.55; }
+.aedge-runs-on { stroke: #94a3b8; }
+.aedge-failover-to { stroke: #94a3b8; stroke-dasharray: 5,4; }
+.aedge-cluster-member { stroke: #a78bfa; stroke-dasharray: 1,3; stroke-linecap: round; stroke-width: 1.6; }
+.aedge-host.aedge-dim { stroke-opacity: 0.04 !important; }
+.aedge-host.aedge-hi { stroke-opacity: 0.85 !important; }
+
+/* ── Legend ── */
+.hlegend-line { display: inline-block; width: 20px; height: 0; vertical-align: middle; margin-right: 4px; }
+.hlegend-deployed-on { border-top: 2px dashed #22d3ee; }
+.hlegend-runs-on { border-top: 2px solid #94a3b8; }
+.hlegend-failover-to { border-top: 2px dashed #94a3b8; }
+.hlegend-cluster-member { border-top: 2px dotted #a78bfa; }
+.hlegend-box { display: inline-block; width: 12px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: middle; border: 2px solid; }
+.hsim-key-failed { border-color: #f85149; border-width: 3px; }
+.hsim-key-down { border-color: #e74c3c; }
+.hsim-key-recoverable { border-color: #58a6ff; border-style: dashed; }
+.hsim-key-degraded { border-color: #e3b341; }
+.hsim-key-isolated { border-color: #a371f7; border-style: dotted; }
+
+/* ── Impact simulation ── */
+.hsim-dim { opacity: 0.15 !important; }
+.hsim-dim-edge { opacity: 0.06 !important; }
+.hsim-border { stroke-width: 2; }
+.hsim-border-failed { stroke-width: 3.5; }
+.hsim-border-recoverable { stroke-dasharray: 6,3; }
+.hsim-border-isolated { stroke-dasharray: 2,3; stroke-linecap: round; stroke-width: 2.5; }
+.hsim-label { font-size: 9px; font-weight: 700; letter-spacing: 0.5px; pointer-events: none; }
+.hsim-summary { max-width: 360px; }
+.hsim-summary .hsim-infra div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ── Detail / sidebar ── */
+.hsim-alert { padding: 6px 14px; font-size: 10px; border-left: 3px solid; }
+.hsim-alert-failed { background: rgba(248,81,73,0.10); border-color: #f85149; }
+.hsim-alert-failed .adp-alert-label { color: #f85149; }
+.hsim-alert-down { background: rgba(231,76,60,0.08); border-color: #e74c3c; }
+.hsim-alert-down .adp-alert-label { color: #e74c3c; }
+.hsim-alert-recoverable { background: rgba(88,166,255,0.08); border-color: #58a6ff; }
+.hsim-alert-recoverable .adp-alert-label { color: #58a6ff; }
+.hsim-alert-degraded { background: rgba(227,179,65,0.08); border-color: #e3b341; }
+.hsim-alert-degraded .adp-alert-label { color: #e3b341; }
+.hsim-alert-isolated { background: rgba(163,113,247,0.08); border-color: #a371f7; }
+.hsim-alert-isolated .adp-alert-label { color: #a371f7; }
+.hside-section {
+    padding: 8px 12px 3px;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+    color: #6a7088;
+}
+.hside-section span { font-weight: 400; margin-left: 4px; }
+.hside-props { padding: 6px 14px; }
+.hside-help { font-size: 9px; color: #6a7088; }
+.hside-host-vms { padding-bottom: 6px; }
+.hside-mode-ha { color: #3fb950 !important; }
+.hside-mode-manual { color: #d29922 !important; }
+.hside-mode-unplaced { color: #f85149 !important; }
+
+/* ── Light mode ── */
+[data-bs-theme="light"] .hcard .hcard-bg { fill: #ffffff; stroke: rgba(0,0,0,0.1); }
+[data-bs-theme="light"] .hcard-cluster .hcard-bg { fill: #faf8ff; stroke: rgba(124,58,237,0.25); }
+[data-bs-theme="light"] .hcard:hover .hcard-bg { stroke: rgba(0,0,0,0.2); }
+[data-bs-theme="light"] .hcard.selected .hcard-bg { stroke: #2563eb; }
+[data-bs-theme="light"] .hcard .hcard-name { fill: #1f2937; }
+[data-bs-theme="light"] .hcard .hcard-sub,
+[data-bs-theme="light"] .hcard .hcard-icon { fill: #6b7280; }
+[data-bs-theme="light"] .hcard-badge text { fill: #4b5563; }
+[data-bs-theme="light"] .hcard-badge-type text { fill: #1d4ed8; }
+[data-bs-theme="light"] .hcard-badge-ha text { fill: #15803d; }
+[data-bs-theme="light"] .hcard-badge-manual text { fill: #a16207; }
+[data-bs-theme="light"] .hcard-badge-cloud text { fill: #0e7490; }
+[data-bs-theme="light"] .aedge-runs-on,
+[data-bs-theme="light"] .aedge-failover-to { stroke: #64748b; }
+[data-bs-theme="light"] .aedge-cluster-member { stroke: #7c3aed; }
+[data-bs-theme="light"] .hside-section,
+[data-bs-theme="light"] .hside-help { color: #6b7280; }
