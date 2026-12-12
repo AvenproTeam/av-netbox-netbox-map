@@ -13,6 +13,12 @@ class MapConfig(PluginConfig):
         'default_grid_width': 20,
         'default_grid_height': 20,
         'default_tile_size': 60,
+        # Hosting chain (app -> VM -> host / cluster). `hosting_view` is the UI
+        # feature flag; `cluster_failure_mode` is "ha" (a VM floating in a
+        # cluster is degraded until every member host is down) or "strict"
+        # (down as soon as one member host is down).
+        'hosting_view': False,
+        'cluster_failure_mode': 'ha',
     }
 
     def ready(self):
