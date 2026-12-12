@@ -270,7 +270,8 @@ class LoadInfraGraphTest(InfraTestData, TestCase):
 
     def test_query_count_does_not_grow(self):
         hosting.load_infra_graph(core_roles=['core'])  # warm the content type cache
-        with CaptureQueriesContext(connection) as small:
+        no_core = self.settings(PLUGINS_CONFIG=_plugin_config(network_core_roles=[]))
+        with no_core, CaptureQueriesContext(connection) as small:
             hosting.impact_for_nodes([self.nid(self.sw_a)])
         for i in range(5):
             extra_sw = Device.objects.create(
@@ -288,7 +289,7 @@ class LoadInfraGraphTest(InfraTestData, TestCase):
             ApplicationDeployment.objects.create(
                 application=app, host_type=ContentType.objects.get_for_model(VirtualMachine), host_id=vm.pk,
             )
-        with CaptureQueriesContext(connection) as large:
+        with no_core, CaptureQueriesContext(connection) as large:
             result = hosting.impact_for_nodes([self.nid(self.sw_a)])
         self.assertEqual(len(result['isolated']), 11)  # host-1, 5 extra switches and their hosts
         self.assertEqual(len(small), len(large))
@@ -297,6 +298,7 @@ class LoadInfraGraphTest(InfraTestData, TestCase):
 class InfraImpactTest(InfraTestData, TestCase):
 
     def impact(self, *failed, **config):
+        config.setdefault('network_core_roles', [])  # independent of the instance's own setting
         with self.settings(PLUGINS_CONFIG=_plugin_config(**config)):
             return hosting.impact_for_nodes([self.nid(f) for f in failed])
 
@@ -382,7 +384,8 @@ class InfraImpactTest(InfraTestData, TestCase):
         user = User.objects.create_user(username='reach-user', password='testpass')
         self.client.force_login(user)
         url = reverse('plugins:netbox_map:topology_impact')
-        data = self.client.get(url, {'node': self.nid(self.sw_a)}).json()
+        with self.settings(PLUGINS_CONFIG=_plugin_config(network_core_roles=[])):
+            data = self.client.get(url, {'node': self.nid(self.sw_a)}).json()
         self.assertEqual(data['isolated'], [self.nid(self.hosts[0])])
         self.assertEqual(data['reasons'][self.nid(self.hosts[0])], ['network: sw-a'])
 
@@ -393,7 +396,10 @@ class AppTopologyInfraTest(InfraTestData, TestCase):
         Device.objects.filter(pk=self.sw_a.pk).update(status='offline')
         user = User.objects.create_user(username='reach-data', password='testpass')
         self.client.force_login(user)
-        data = self.client.get(reverse('plugins:netbox_map:topology_app_data'), {'include_hosting': '1'}).json()
+        with self.settings(PLUGINS_CONFIG=_plugin_config(network_core_roles=[])):
+            data = self.client.get(
+                reverse('plugins:netbox_map:topology_app_data'), {'include_hosting': '1'},
+            ).json()
         by_id = {n['id']: n for n in data['nodes']}
         host = by_id[self.nid(self.hosts[0])]
         self.assertEqual((host['host_status'], host['host_down_reasons']), ('isolated', ['network: sw-a']))
